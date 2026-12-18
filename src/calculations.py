@@ -19,8 +19,9 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 
 from src.evidence import (
-    extract_metric_identities,
+    extract_measurement_context,
     normalize_unit,
+    resolve_primary_metric_identity,
     validate_extracted_facts,
     verify_fact_against_citation,
 )
@@ -245,10 +246,11 @@ def execute_grounded_calculation(
         c.model_copy(update={"label": f"[C{idx}]"}) for idx, c in enumerate(used_citations, start=1)
     ]
 
-    # 4. Verify metric identity compatibility between operands.
-    metrics_a = extract_metric_identities(f"{fact_a.name} {fact_a.context}")
-    metrics_b = extract_metric_identities(f"{fact_b.name} {fact_b.context}")
-    if metrics_a and metrics_b and metrics_a.isdisjoint(metrics_b):
+    # 4. Verify primary metric identity compatibility between operands
+    #    (derived from fact.name + trusted source clause; never broadened by shared fact.context).
+    metrics_a = resolve_primary_metric_identity(fact_a, cit_a)
+    metrics_b = resolve_primary_metric_identity(fact_b, cit_b)
+    if metrics_a and metrics_b and metrics_a != metrics_b:
         return GroundedCalculationResult(
             status="invalid_evidence",
             operation=plan.operation,
@@ -262,19 +264,54 @@ def execute_grounded_calculation(
             error_message=f"Metric mismatch: {sorted(metrics_a)} vs {sorted(metrics_b)}.",
         )
 
-    # 5. Verify experimental context compatibility.
-    if _contexts_conflict(fact_a.context, fact_b.context):
+    # 5. Verify cross-operand measurement context compatibility (splits, statistics, datasets).
+    #    Comparison roles (baseline/proposed, before/after) are intentionally allowed.
+    splits_a, stats_a, datasets_a = extract_measurement_context(fact_a, cit_a)
+    splits_b, stats_b, datasets_b = extract_measurement_context(fact_b, cit_b)
+    if _contexts_conflict(fact_a.context, fact_b.context) or (
+        splits_a and splits_b and splits_a != splits_b
+    ):
         return GroundedCalculationResult(
             status="insufficient_evidence",
             operation=plan.operation,
             operands=[fact_a, fact_b],
             citations=used_citations,
             explanation=(
-                f"Operands come from incompatible experimental contexts "
-                f"('{fact_a.context}' vs '{fact_b.context}') and cannot be compared directly."
+                f"Operands come from incompatible evaluation splits "
+                f"({sorted(splits_a) or [fact_a.context]} vs "
+                f"{sorted(splits_b) or [fact_b.context]}) and cannot be compared directly "
+                f"with {plan.operation.replace('_', ' ')}."
             ),
             error_code="INCOMPATIBLE_CONTEXTS",
-            error_message="Incompatible experimental contexts.",
+            error_message="Incompatible evaluation splits.",
+        )
+
+    if stats_a and stats_b and stats_a != stats_b:
+        return GroundedCalculationResult(
+            status="insufficient_evidence",
+            operation=plan.operation,
+            operands=[fact_a, fact_b],
+            citations=used_citations,
+            explanation=(
+                f"Operands use incompatible summary statistics "
+                f"({sorted(stats_a)} vs {sorted(stats_b)}) and cannot be compared like-for-like."
+            ),
+            error_code="INCOMPATIBLE_CONTEXTS",
+            error_message=f"Incompatible statistics: {sorted(stats_a)} vs {sorted(stats_b)}.",
+        )
+
+    if datasets_a and datasets_b and datasets_a != datasets_b:
+        return GroundedCalculationResult(
+            status="insufficient_evidence",
+            operation=plan.operation,
+            operands=[fact_a, fact_b],
+            citations=used_citations,
+            explanation=(
+                f"Operands come from different evaluation datasets "
+                f"({sorted(datasets_a)} vs {sorted(datasets_b)}) and cannot be compared directly."
+            ),
+            error_code="INCOMPATIBLE_CONTEXTS",
+            error_message=f"Incompatible datasets: {sorted(datasets_a)} vs {sorted(datasets_b)}.",
         )
 
     # 6. Verify unit compatibility.

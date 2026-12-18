@@ -307,6 +307,94 @@ def _recover_trusted_clauses(full_text: str, quote: str) -> list[list[str]]:
     return occurrences
 
 
+_DATASET_PHRASE_RE = re.compile(
+    r"\b(?:dataset|benchmark|corpus)\s+([a-z0-9][a-z0-9_-]*)\b"
+    r"|\b([a-z0-9][a-z0-9_-]*)\s+(?:dataset|benchmark|corpus)\b"
+    r"|\b(cifar-?10|cifar-?100|imagenet|mnist|squad|glue|mmlu|syn-bench-v[0-9]+)\b",
+    re.IGNORECASE,
+)
+_NON_DATASET_TOKENS: set[str] = {
+    "is",
+    "was",
+    "were",
+    "the",
+    "a",
+    "an",
+    "of",
+    "on",
+    "in",
+    "for",
+    "split",
+    "set",
+    "same",
+    "this",
+    "that",
+    "our",
+    "evaluation",
+    "held-out",
+    "test",
+    "training",
+    "validation",
+}
+
+
+def extract_dataset_identifiers(text: str) -> set[str]:
+    """Extract explicitly named evaluation dataset/benchmark identifiers."""
+    found: set[str] = set()
+    for match in _DATASET_PHRASE_RE.finditer(text):
+        raw = match.group(1) or match.group(2) or match.group(3) or ""
+        norm = raw.strip().lower()
+        if not norm or norm in _NON_DATASET_TOKENS:
+            continue
+        found.add(norm)
+    return found
+
+
+def resolve_primary_metric_identity(
+    fact: ExtractedFact,
+    citation: ValidatedCitation,
+) -> set[str]:
+    """Resolve an operand's primary metric identity without broadening from ``fact.context``.
+
+    Priority:
+    1. Explicit canonical metric identity in ``fact.name``.
+    2. Trusted recovered source clause(s) in ``citation.full_text``.
+    3. Fallback to ``fact.context`` only if neither (1) nor (2) identifies a metric.
+    """
+    from_name = extract_metric_identities(fact.name)
+    if from_name:
+        return from_name
+
+    quote = fact.quote.strip() if fact.quote is not None else citation.quote.strip()
+    occurrences = _recover_trusted_clauses(citation.full_text, quote)
+    trusted_text = " ".join(c for occ in occurrences for c in occ) or citation.quote
+    from_source = extract_metric_identities(trusted_text)
+    if from_source:
+        return from_source
+
+    return extract_metric_identities(fact.context)
+
+
+def extract_measurement_context(
+    fact: ExtractedFact,
+    citation: ValidatedCitation,
+) -> tuple[set[str], set[str], set[str]]:
+    """Extract (splits, statistics, datasets) from fact fields + trusted source clause.
+
+    Intentionally excludes comparison roles (baseline/proposed, before/after) because those
+    roles identify the two sides of a like-for-like comparison.
+    """
+    quote = fact.quote.strip() if fact.quote is not None else citation.quote.strip()
+    occurrences = _recover_trusted_clauses(citation.full_text, quote)
+    trusted_text = " ".join(c for occ in occurrences for c in occ) or citation.quote
+    combined = f"{fact.name} {fact.context} {trusted_text}"
+    quals = extract_qualifiers(combined)
+    splits = quals[0]  # train / validation / test
+    stats = quals[3]  # min / max / mean / median
+    datasets = extract_dataset_identifiers(combined)
+    return splits, stats, datasets
+
+
 def _check_single_clause_against_fact(
     clause: str,
     fact: ExtractedFact,
@@ -345,9 +433,10 @@ def _check_single_clause_against_fact(
             f"Exact value {fact.value}{fact.unit} not found in recovered clause.",
         )
 
-    fact_desc = f"{fact.name} {fact.context}"
-    fact_metrics = extract_metric_identities(fact_desc)
-    fact_quals = extract_qualifiers(fact_desc)
+    # Primary metric identity comes from fact.name (never broadened by shared descriptive context).
+    fact_metrics = extract_metric_identities(fact.name) or extract_metric_identities(fact.context)
+    fact_quals = extract_qualifiers(f"{fact.name} {fact.context}")
+    fact_datasets = extract_dataset_identifiers(f"{fact.name} {fact.context}")
 
     last_code = "AMBIGUOUS_METRIC_ASSOCIATION"
     last_msg = f"Ambiguous metric association for fact '{fact.name}'."
@@ -443,6 +532,16 @@ def _check_single_clause_against_fact(
                 parent_failed = True
                 break
         if parent_failed:
+            continue
+
+        # 4. Reject if model-supplied context names a different dataset than the trusted clause.
+        clause_datasets = extract_dataset_identifiers(clause)
+        if fact_datasets and clause_datasets and fact_datasets.isdisjoint(clause_datasets):
+            last_code = "INCOMPATIBLE_CONTEXTS"
+            last_msg = (
+                f"Dataset mismatch for fact '{fact.name}': claimed {sorted(fact_datasets)}, "
+                f"but trusted source clause specifies {sorted(clause_datasets)}."
+            )
             continue
 
         return True, None, None

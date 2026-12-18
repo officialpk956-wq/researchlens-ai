@@ -632,3 +632,399 @@ def test_validate_and_execute_same_chunk_separate_docs_scope_and_stale(tmp_path:
         assert res_stale.value is None
     finally:
         store.close()
+
+
+def test_reproduce_cross_operand_shared_context_and_split_mismatch(tmp_path: Path) -> None:
+    """Reproduction of independently audited Case A (shared context) and Case B (empty context)."""
+    store = Store(str(tmp_path / "cross_op.duckdb"), load_embedding_model=False)
+    embedder = OfflineHashEmbeddingService(embedding_dimension=384)
+    tok = DeterministicTestTokenizer()
+    try:
+        # CASE A: accuracy vs precision with shared descriptive context
+        doc_a = tmp_path / "case_a.md"
+        doc_a.write_text(
+            "# Case A\n\nBaseline accuracy was 72%. Proposed precision was 81%.\n",
+            encoding="utf-8",
+        )
+        ra = ingest_file(store, doc_a, tokenizer=tok, generate_embeddings=False)
+        assert ra.document_id is not None
+
+        # CASE B: training accuracy vs test accuracy with empty fact.context
+        doc_b = tmp_path / "case_b.md"
+        doc_b.write_text(
+            "# Case B\n\nBaseline training accuracy was 72%. Proposed test accuracy was 81%.\n",
+            encoding="utf-8",
+        )
+        rb = ingest_file(store, doc_b, tokenizer=tok, generate_embeddings=False)
+        assert rb.document_id is not None
+
+        store.embed_pending_documents(embedder)
+
+        ret_a = retrieve(
+            store,
+            RetrievalRequest(
+                query="Baseline accuracy Proposed precision",
+                document_ids=[ra.document_id],
+                candidate_top_k=4,
+                final_top_k=4,
+            ),
+            embedding_service=embedder,
+        )
+        chunk_a = ret_a.selected_chunks[0]
+        res_a = validate_and_execute_grounded_calculation(
+            CalculationPlan(
+                operation="relative_percentage_change",
+                operand_names=["baseline_accuracy", "proposed_precision"],
+            ),
+            [
+                ExtractedFact(
+                    name="baseline_accuracy",
+                    value=72,
+                    unit="%",
+                    source_chunk=chunk_a.chunk_id,
+                    quote="Baseline accuracy was 72%.",
+                    context="accuracy and precision comparison",
+                ),
+                ExtractedFact(
+                    name="proposed_precision",
+                    value=81,
+                    unit="%",
+                    source_chunk=chunk_a.chunk_id,
+                    quote="Proposed precision was 81%.",
+                    context="accuracy and precision comparison",
+                ),
+            ],
+            ret_a,
+            store,
+        )
+        assert res_a.status in ("invalid_evidence", "insufficient_evidence")
+        assert res_a.value is None
+
+        ret_b = retrieve(
+            store,
+            RetrievalRequest(
+                query="Baseline training accuracy Proposed test accuracy",
+                document_ids=[rb.document_id],
+                candidate_top_k=4,
+                final_top_k=4,
+            ),
+            embedding_service=embedder,
+        )
+        chunk_b = ret_b.selected_chunks[0]
+        res_b = validate_and_execute_grounded_calculation(
+            CalculationPlan(
+                operation="relative_percentage_change",
+                operand_names=["baseline_training_accuracy", "proposed_test_accuracy"],
+            ),
+            [
+                ExtractedFact(
+                    name="baseline_training_accuracy",
+                    value=72,
+                    unit="%",
+                    source_chunk=chunk_b.chunk_id,
+                    quote="Baseline training accuracy was 72%.",
+                    context="",
+                ),
+                ExtractedFact(
+                    name="proposed_test_accuracy",
+                    value=81,
+                    unit="%",
+                    source_chunk=chunk_b.chunk_id,
+                    quote="Proposed test accuracy was 81%.",
+                    context="",
+                ),
+            ],
+            ret_b,
+            store,
+        )
+        assert res_b.status in ("invalid_evidence", "insufficient_evidence")
+        assert res_b.value is None
+    finally:
+        store.close()
+
+
+def test_cross_operand_negative_and_positive_compatibility_matrix(tmp_path: Path) -> None:
+    """Like-for-like cross-operand compatibility tests (negative 1-8, positive 1-4)."""
+    store = Store(str(tmp_path / "compat_matrix.duckdb"), load_embedding_model=False)
+    embedder = OfflineHashEmbeddingService(embedding_dimension=384)
+    tok = DeterministicTestTokenizer()
+    try:
+        doc = tmp_path / "matrix.md"
+        doc.write_text(
+            (
+                "# Compatibility Matrix\n\n"
+                "Baseline precision was 70%. Proposed recall was 84%.\n"
+                "Baseline training accuracy was 72% on dataset Alpha. "
+                "Proposed training accuracy was 81% on dataset Alpha.\n"
+                "Baseline validation accuracy was 78% on dataset Alpha.\n"
+                "Baseline test accuracy was 72% on CIFAR-10. "
+                "Proposed test accuracy was 81% on CIFAR-10.\n"
+                "Proposed test accuracy was 88% on ImageNet.\n"
+                "Mean latency was 120 ms on benchmark X. Median latency was 95 ms on benchmark X.\n"
+                "Baseline latency was 200 ms on benchmark X. "
+                "Proposed latency was 150 ms on benchmark X.\n"
+                "Latency before optimization was 200 ms. Latency after optimization was 150 ms.\n"
+            ),
+            encoding="utf-8",
+        )
+        r = ingest_file(store, doc, tokenizer=tok, generate_embeddings=False)
+        assert r.document_id is not None
+        store.embed_pending_documents(embedder)
+
+        ret = retrieve(
+            store,
+            RetrievalRequest(
+                query=(
+                    "precision recall training validation test accuracy latency CIFAR-10 ImageNet"
+                ),
+                document_ids=[r.document_id],
+                candidate_top_k=4,
+                final_top_k=4,
+            ),
+            embedding_service=embedder,
+        )
+        chunk = ret.selected_chunks[0]
+
+        def _run_e2e(
+            fa: ExtractedFact,
+            fb: ExtractedFact,
+            op: str = "relative_percentage_change",
+        ):
+            return validate_and_execute_grounded_calculation(
+                CalculationPlan(operation=op, operand_names=[fa.name, fb.name]),  # type: ignore[arg-type]
+                [fa, fb],
+                ret,
+                store,
+            )
+
+        # NEGATIVE 2: Precision vs Recall with shared context
+        r_pr = _run_e2e(
+            ExtractedFact(
+                name="baseline_precision",
+                value=70,
+                unit="%",
+                source_chunk=chunk.chunk_id,
+                quote="Baseline precision was 70%.",
+                context="precision and recall summary",
+            ),
+            ExtractedFact(
+                name="proposed_recall",
+                value=84,
+                unit="%",
+                source_chunk=chunk.chunk_id,
+                quote="Proposed recall was 84%.",
+                context="precision and recall summary",
+            ),
+        )
+        assert r_pr.status == "invalid_evidence"
+        assert r_pr.error_code == "METRIC_MISMATCH"
+        assert r_pr.value is None
+
+        # NEGATIVE 4: Training accuracy vs Validation accuracy
+        r_tv = _run_e2e(
+            ExtractedFact(
+                name="baseline_training_accuracy",
+                value=72,
+                unit="%",
+                source_chunk=chunk.chunk_id,
+                quote="Baseline training accuracy was 72% on dataset Alpha.",
+            ),
+            ExtractedFact(
+                name="baseline_validation_accuracy",
+                value=78,
+                unit="%",
+                source_chunk=chunk.chunk_id,
+                quote="Baseline validation accuracy was 78% on dataset Alpha.",
+            ),
+        )
+        assert r_tv.status == "insufficient_evidence"
+        assert r_tv.error_code == "INCOMPATIBLE_CONTEXTS"
+        assert r_tv.value is None
+
+        # NEGATIVE 5: Mean latency vs Median latency
+        r_mm = _run_e2e(
+            ExtractedFact(
+                name="mean_latency",
+                value=120,
+                unit="ms",
+                source_chunk=chunk.chunk_id,
+                quote="Mean latency was 120 ms on benchmark X.",
+            ),
+            ExtractedFact(
+                name="median_latency",
+                value=95,
+                unit="ms",
+                source_chunk=chunk.chunk_id,
+                quote="Median latency was 95 ms on benchmark X.",
+            ),
+        )
+        assert r_mm.status == "insufficient_evidence"
+        assert r_mm.error_code == "INCOMPATIBLE_CONTEXTS"
+        assert r_mm.value is None
+
+        # NEGATIVE 6: Different identified evaluation datasets (CIFAR-10 vs ImageNet)
+        r_ds = _run_e2e(
+            ExtractedFact(
+                name="baseline_test_accuracy",
+                value=72,
+                unit="%",
+                source_chunk=chunk.chunk_id,
+                quote="Baseline test accuracy was 72% on CIFAR-10.",
+            ),
+            ExtractedFact(
+                name="proposed_test_accuracy",
+                value=88,
+                unit="%",
+                source_chunk=chunk.chunk_id,
+                quote="Proposed test accuracy was 88% on ImageNet.",
+            ),
+        )
+        assert r_ds.status == "insufficient_evidence"
+        assert r_ds.error_code == "INCOMPATIBLE_CONTEXTS"
+        assert r_ds.value is None
+
+        # NEGATIVE 7: Model-supplied context contradicts trusted source (claims test on train)
+        r_contra_ctx = _run_e2e(
+            ExtractedFact(
+                name="baseline_accuracy",
+                value=72,
+                unit="%",
+                source_chunk=chunk.chunk_id,
+                quote="Baseline training accuracy was 72% on dataset Alpha.",
+                context="test split",
+            ),
+            ExtractedFact(
+                name="proposed_accuracy",
+                value=81,
+                unit="%",
+                source_chunk=chunk.chunk_id,
+                quote="Proposed test accuracy was 81% on CIFAR-10.",
+                context="test split",
+            ),
+        )
+        assert r_contra_ctx.status in ("invalid_evidence", "insufficient_evidence")
+        assert r_contra_ctx.value is None
+
+        # NEGATIVE 8 (direct execute_grounded_calculation): Same units (%) but accuracy vs recall
+        r_direct_mismatch = execute_grounded_calculation(
+            CalculationPlan(
+                operation="absolute_difference",
+                operand_names=["baseline_accuracy", "proposed_recall"],
+            ),
+            [
+                ExtractedFact(
+                    name="baseline_accuracy",
+                    value=72,
+                    unit="%",
+                    source_chunk="c1",
+                    quote="Baseline accuracy was 72%.",
+                    context="accuracy vs recall",
+                ),
+                ExtractedFact(
+                    name="proposed_recall",
+                    value=84,
+                    unit="%",
+                    source_chunk="c2",
+                    quote="Proposed recall was 84%.",
+                    context="accuracy vs recall",
+                ),
+            ],
+            [
+                _cit("[C1]", "c1", "a.md", "Baseline accuracy was 72%."),
+                _cit("[C2]", "c2", "b.md", "Proposed recall was 84%."),
+            ],
+        )
+        assert r_direct_mismatch.status == "invalid_evidence"
+        assert r_direct_mismatch.error_code == "METRIC_MISMATCH"
+        assert r_direct_mismatch.value is None
+        assert len(r_direct_mismatch.citations) == 2
+
+        # POSITIVE 1: Baseline test accuracy 72% vs proposed test accuracy 81% on CIFAR-10
+        r_pos1 = _run_e2e(
+            ExtractedFact(
+                name="baseline_test_accuracy",
+                value=72,
+                unit="%",
+                source_chunk=chunk.chunk_id,
+                quote="Baseline test accuracy was 72% on CIFAR-10.",
+                metric_direction="higher_is_better",
+            ),
+            ExtractedFact(
+                name="proposed_test_accuracy",
+                value=81,
+                unit="%",
+                source_chunk=chunk.chunk_id,
+                quote="Proposed test accuracy was 81% on CIFAR-10.",
+                metric_direction="higher_is_better",
+            ),
+        )
+        assert r_pos1.status == "supported"
+        assert r_pos1.value == pytest.approx(12.5)
+        assert r_pos1.absolute_difference == pytest.approx(9.0)
+        assert r_pos1.absolute_difference_unit == "percentage points"
+
+        # POSITIVE 2: Baseline latency 200 ms vs proposed latency 150 ms under same conditions
+        r_pos2 = _run_e2e(
+            ExtractedFact(
+                name="baseline_latency",
+                value=200,
+                unit="ms",
+                source_chunk=chunk.chunk_id,
+                quote="Baseline latency was 200 ms on benchmark X.",
+                metric_direction="lower_is_better",
+            ),
+            ExtractedFact(
+                name="proposed_latency",
+                value=150,
+                unit="ms",
+                source_chunk=chunk.chunk_id,
+                quote="Proposed latency was 150 ms on benchmark X.",
+                metric_direction="lower_is_better",
+            ),
+        )
+        assert r_pos2.status == "supported"
+        assert r_pos2.value == pytest.approx(-25.0)
+
+        # POSITIVE 3: Baseline training accuracy vs proposed training accuracy on same dataset
+        r_pos3 = _run_e2e(
+            ExtractedFact(
+                name="baseline_training_accuracy",
+                value=72,
+                unit="%",
+                source_chunk=chunk.chunk_id,
+                quote="Baseline training accuracy was 72% on dataset Alpha.",
+            ),
+            ExtractedFact(
+                name="proposed_training_accuracy",
+                value=81,
+                unit="%",
+                source_chunk=chunk.chunk_id,
+                quote="Proposed training accuracy was 81% on dataset Alpha.",
+            ),
+        )
+        assert r_pos3.status == "supported"
+        assert r_pos3.value == pytest.approx(12.5)
+
+        # POSITIVE 4: Before and after values for the same metric
+        r_pos4 = _run_e2e(
+            ExtractedFact(
+                name="before_latency",
+                value=200,
+                unit="ms",
+                source_chunk=chunk.chunk_id,
+                quote="Latency before optimization was 200 ms.",
+                metric_direction="lower_is_better",
+            ),
+            ExtractedFact(
+                name="after_latency",
+                value=150,
+                unit="ms",
+                source_chunk=chunk.chunk_id,
+                quote="Latency after optimization was 150 ms.",
+                metric_direction="lower_is_better",
+            ),
+        )
+        assert r_pos4.status == "supported"
+        assert r_pos4.value == pytest.approx(-25.0)
+    finally:
+        store.close()

@@ -275,3 +275,19 @@ A number appearing verbatim inside a retrieved chunk proves only **lexical exist
 ### Updated Existing Tests
 Three pre-existing unit tests in `tests/test_grounded_calculations.py` (`test_latency_reduction_direction_aware_vs_neutral`, `test_incompatible_units_contexts_and_conflicts`, and `test_addition_subtraction_ratio_and_swapped_operands`) previously used placeholder citation quotes without matching metric/unit text (e.g., `"a"`, `"b"`, `"80"` without `"ms"`). They were updated to supply legitimate grounded quotes so they test their intended behaviors under the strengthened provenance contract.
 
+---
+
+## 17. Cross-Operand Compatibility Policy (Final Phase 4 Correction)
+
+An independent audit of commit `876a598` identified two cross-operand compatibility edge cases through `validate_and_execute_grounded_calculation()`:
+- **Case A (Shared descriptive context):** `baseline_accuracy=72%` vs `proposed_precision=81%` both carrying `context='accuracy and precision comparison'` passed because `extract_metric_identities(f"{fact.name} {fact.context}")` yielded `{'accuracy', 'precision'}` for both operands.
+- **Case B (Empty `fact.context` hiding split mismatch):** `baseline_training_accuracy=72%` vs `proposed_test_accuracy=81%` with `context=''` passed because `_contexts_conflict()` only inspected `fact.context` and ignored `fact.name` and the trusted source clause.
+
+### Corrected Deterministic Policy
+1. **Primary metric identity (`resolve_primary_metric_identity`):** Resolves each operand's primary metric from `fact.name` first, then the recovered trusted source clause, falling back to `fact.context` only when neither names a metric. Shared descriptive context strings can never broaden or override an operand's primary metric.
+2. **Measurement context vs comparison role (`extract_measurement_context`):** Extracts `(splits, statistics, datasets)` from `fact.name`, `fact.context`, and the recovered trusted source clause:
+   - Rejects mismatched splits (`train` vs `test`, `train` vs `validation`, `validation` vs `test`), mismatched summary statistics (`mean` vs `median`, `min` vs `max`), and different explicitly identified datasets (`CIFAR-10` vs `ImageNet`, `dataset Alpha` vs `dataset Beta`) with `INCOMPATIBLE_CONTEXTS` and `value=None`.
+   - Intentionally permits comparison roles (`baseline` vs `proposed`, `before` vs `after`) on the same metric, split, statistic, and dataset.
+3. **Operation-aware boundary:** Generic `relative_percentage_change` and `absolute_difference` require like-for-like measurements; cross-split comparisons (such as a generalization gap) are not silently inferred.
+
+
