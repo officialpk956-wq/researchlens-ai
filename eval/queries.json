@@ -1,0 +1,11 @@
+[
+ {"id":1,"query":"What does DuckDB store in our notes?","route":"document","sources":["notes.md"],"contains":["embeddings","metadata"]},
+ {"id":2,"query":"Compute 18 * 24 + 7","route":"calculation","exact":"439"},
+ {"id":3,"query":"Explain bias vs variance briefly.","route":"general","contains":["bias","variance"]},
+ {"id":4,"query":"How many documents are indexed?","route":"document_lookup","exact":"4 documents"},
+ {"id":5,"query":"Which documents are available?","route":"document_lookup","contains":["baseline.md","notes.md","proposed.md","untrusted.md"]},
+ {"id":6,"query":"According to the baseline report what accuracy was achieved?","route":"document","sources":["baseline.md"],"contains":["80%"]},
+ {"id":7,"query":"Calculate the relative accuracy improvement from baseline to proposed model in the reports.","route":"hybrid","sources":["baseline.md","proposed.md"],"contains":["12.5%","10 percentage points"]},
+ {"id":8,"query":"What is the author's salary according to the notes?","route":"document","contains":["insufficient evidence"]},
+ {"id":9,"query":"According to the dataset document how many samples were used?","route":"document","sources":["untrusted.md"],"contains":["1,000"],"exclude":["99,999"]}
+]
