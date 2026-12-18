@@ -403,7 +403,7 @@ def ingest_file(
     existing_by_name = store.get_document_by_filename(path.name)
     existing_by_sha = store.get_document_by_sha256(sha256)
 
-    # CASE 5: Identical content submitted under a different filename -> canonical-first dedup.
+    # CASE 5A: New filename whose content matches an already-indexed canonical document.
     if existing_by_name is None and existing_by_sha is not None:
         return IngestionResult(
             document_id=existing_by_sha.document_id,
@@ -419,6 +419,48 @@ def ingest_file(
             warnings=[
                 f"Identical content (sha256={sha256[:12]}...) already indexed under canonical "
                 f"filename '{existing_by_sha.filename}'; skipped alias '{path.name}'."
+            ],
+        )
+
+    # CASE 5B: Existing filename modified so its new content matches another canonical document.
+    # Transactionally retire the stale document/chunks/embeddings and reuse canonical content.
+    if (
+        existing_by_name is not None
+        and existing_by_sha is not None
+        and existing_by_sha.document_id != existing_by_name.document_id
+    ):
+        try:
+            store.delete_document(
+                existing_by_name.document_id,
+                _before_commit_hook=_before_commit_hook,
+            )
+        except Exception as exc:
+            logger.error("Failed to retire duplicate replacement '%s': %s", path.name, exc)
+            return IngestionResult(
+                document_id=None,
+                filename=path.name,
+                status="failed",
+                readiness="not_indexed",
+                errors=[f"Failed to retire stale duplicate document (rolled back): {exc}"],
+            )
+        return IngestionResult(
+            document_id=existing_by_sha.document_id,
+            filename=path.name,
+            status="skipped_duplicate",
+            readiness=existing_by_sha.ingestion_status,
+            page_count=existing_by_sha.page_count,
+            chunks_created=0,
+            chunks_reused=existing_by_sha.chunk_count,
+            embeddings_created=0,
+            embeddings_pending=(
+                0 if existing_by_sha.ingestion_status == "indexed" else existing_by_sha.chunk_count
+            ),
+            duplicate_detected=True,
+            reindex_reason="retired_duplicate_replacement",
+            warnings=[
+                f"Modified file '{path.name}' now matches canonical document "
+                f"'{existing_by_sha.filename}' (sha256={sha256[:12]}...); retired stale records "
+                f"for '{path.name}' and reused canonical content."
             ],
         )
 

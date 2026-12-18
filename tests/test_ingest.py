@@ -285,3 +285,177 @@ def test_sample_docs_directory_ingestion_produces_multiple_chunks() -> None:
         assert all(r.status == "indexed" for r in results)
         total_chunks = sum(r.chunks_created for r in results)
         assert total_chunks > 8
+
+
+def test_existing_document_replaced_with_another_documents_content_no_duplicates(
+    tmp_path: Path,
+) -> None:
+    """Covers duplicate replacement lifecycle: merge, no stale text, zero extra encode, idempotency,
+    subsequent divergence, and chunk-config reindexing."""
+    tok = DeterministicTestTokenizer()
+    a_file = tmp_path / "a.md"
+    b_file = tmp_path / "b.md"
+    a_file.write_text("alpha unique", encoding="utf-8")
+    b_file.write_text("beta different", encoding="utf-8")
+
+    with Store(":memory:", offline=True) as store:
+        ra = ingest_file(store, a_file, tokenizer=tok)
+        rb = ingest_file(store, b_file, tokenizer=tok)
+        assert ra.status == "indexed"
+        assert rb.status == "indexed"
+        a_doc = store.get_document_by_filename("a.md")
+        assert a_doc is not None
+        a_sha_prefix = a_doc.sha256[:5]
+        a_chunk_ids_before = [c.chunk_id for c in store.get_chunks(a_doc.document_id)]
+
+        # Spy on store.encode to verify duplicate replacement never regenerates embeddings.
+        encode_calls = 0
+        orig_encode = store.encode
+
+        def tracked_encode(texts: list[str], query: bool = False) -> list[list[float]]:
+            nonlocal encode_calls
+            if not query:
+                encode_calls += 1
+            return orig_encode(texts, query=query)
+
+        store.encode = tracked_encode  # type: ignore[method-assign]
+
+        # 1-5: Overwrite b.md with a.md content -> retire b.md, preserve canonical a.md.
+        b_file.write_text("alpha unique", encoding="utf-8")
+        rb2 = ingest_file(store, b_file, tokenizer=tok)
+
+        assert rb2.status == "skipped_duplicate"
+        assert rb2.duplicate_detected is True
+        assert rb2.reindex_reason == "retired_duplicate_replacement"
+        assert rb2.document_id == a_doc.document_id
+        assert rb2.chunks_created == 0
+        assert rb2.embeddings_created == 0
+        assert rb2.chunks_reused == 1
+        assert encode_calls == 0
+
+        # Direct DuckDB record assertions
+        docs = [(d.filename, d.sha256[:5]) for d in store.list_documents()]
+        assert docs == [("a.md", a_sha_prefix)]
+        assert store.db.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 1
+        assert store.db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 1
+        assert store.count_all_embeddings() == 1
+        assert store.count_orphaned_embeddings() == 0
+        assert store.check_integrity()["is_clean"] is True
+        assert [c.chunk_id for c in store.get_chunks(a_doc.document_id)] == a_chunk_ids_before
+
+        # Stale text ("beta different") is completely absent; canonical "alpha unique" searchable.
+        assert (
+            store.db.execute("SELECT COUNT(*) FROM chunks WHERE text LIKE '%beta%'").fetchone()[0]
+            == 0
+        )
+        beta_hits = store.search("beta different")
+        assert all("beta different" not in h["text"] and h["filename"] != "b.md" for h in beta_hits)
+        alpha_hits = store.search("alpha unique")
+        assert len(alpha_hits) == 1
+        assert alpha_hits[0]["filename"] == "a.md"
+        assert alpha_hits[0]["text"] == "alpha unique"
+        assert alpha_hits[0]["score"] > 0.9
+
+        # 6: Repeated duplicate replacement remains idempotent with zero encode calls.
+        rb3 = ingest_file(store, b_file, tokenizer=tok)
+        assert rb3.status == "skipped_duplicate"
+        assert rb3.duplicate_detected is True
+        assert rb3.reindex_reason is None
+        assert encode_calls == 0
+        assert [(d.filename, d.sha256[:5]) for d in store.list_documents()] == [
+            ("a.md", a_sha_prefix)
+        ]
+
+        # 11: Changed chunking settings on canonical a.md after duplicate handling.
+        a_long = "alpha unique " + " ".join(f"item{i}" for i in range(40))
+        a_file.write_text(a_long, encoding="utf-8")
+        b_file.write_text(a_long, encoding="utf-8")
+        ra_long = ingest_file(store, a_file, tokenizer=tok, chunk_size=25, chunk_overlap=5)
+        assert ra_long.status == "reindexed"
+        assert ra_long.chunks_created >= 2
+        ra_cfg = ingest_file(store, a_file, tokenizer=tok, chunk_size=15, chunk_overlap=3)
+        assert ra_cfg.status == "reindexed"
+        assert ra_cfg.reindex_reason == "ingestion_config_changed"
+        calls_before_b = encode_calls
+        rb_dup_after_cfg = ingest_file(store, b_file, tokenizer=tok, chunk_size=15, chunk_overlap=3)
+        assert rb_dup_after_cfg.status == "skipped_duplicate"
+        assert encode_calls == calls_before_b
+        assert store.db.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 1
+        assert store.check_integrity()["is_clean"] is True
+
+        # 7: Previously identical b.md receives distinct content -> indexed independently.
+        b_file.write_text("gamma independent unique content", encoding="utf-8")
+        rb_unique = ingest_file(store, b_file, tokenizer=tok)
+        assert rb_unique.status == "indexed"
+        assert rb_unique.duplicate_detected is False
+        assert [d.filename for d in store.list_documents()] == ["a.md", "b.md"]
+        gamma_hits = store.search("gamma independent")
+        assert gamma_hits[0]["filename"] == "b.md"
+        assert store.check_integrity()["is_clean"] is True
+
+
+def test_duplicate_replacement_rollback_reopen_inventory_and_deletion(tmp_path: Path) -> None:
+    """Covers failed duplicate replacement rollback, on-disk reopening, doc_lookup inventory,
+    and canonical vs retired duplicate deletion semantics."""
+    from src.tools.doc_lookup import Lookup, lookup
+
+    tok = DeterministicTestTokenizer()
+    db_path = tmp_path / "dedup_persist.duckdb"
+    a_file = tmp_path / "a.md"
+    b_file = tmp_path / "b.md"
+    a_file.write_text("alpha unique", encoding="utf-8")
+    b_file.write_text("beta different", encoding="utf-8")
+
+    def boom() -> None:
+        raise RuntimeError("Simulated rollback failure during duplicate retirement")
+
+    with Store(db_path, offline=True) as store:
+        ra = ingest_file(store, a_file, tokenizer=tok)
+        rb = ingest_file(store, b_file, tokenizer=tok)
+        a_id = ra.document_id or ""
+        b_id = rb.document_id or ""
+
+        # 8: Overwrite b.md with a.md content and fail before commit -> rollback keeps b.md.
+        b_file.write_text("alpha unique", encoding="utf-8")
+        failed = ingest_file(store, b_file, tokenizer=tok, _before_commit_hook=boom)
+        assert failed.status == "failed"
+        assert failed.readiness == "not_indexed"
+        assert [d.filename for d in store.list_documents()] == ["a.md", "b.md"]
+        assert store.get_chunks(b_id)[0].text == "beta different"
+        assert store.get_chunks(a_id)[0].text == "alpha unique"
+        assert store.count_all_embeddings() == 2
+        assert store.check_integrity()["is_clean"] is True
+
+        # Retry without failure -> cleanly retires b.md, leaving only canonical a.md.
+        merged = ingest_file(store, b_file, tokenizer=tok)
+        assert merged.status == "skipped_duplicate"
+        assert merged.reindex_reason == "retired_duplicate_replacement"
+
+        # 10: Document inventory reflects canonical-first policy.
+        inv_count = lookup(store.db, Lookup(operation="count"))
+        inv_list = lookup(store.db, Lookup(operation="list"))
+        assert inv_count.count == 1
+        assert inv_list.filenames == ["a.md"]
+
+    # 9: Reopen persisted DB and verify exact state survives restart.
+    with Store(db_path, offline=True) as reopened:
+        assert [d.filename for d in reopened.list_documents()] == ["a.md"]
+        assert reopened.db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 1
+        assert reopened.count_all_embeddings() == 1
+        assert reopened.check_integrity()["is_clean"] is True
+
+        # 12: Deleting already-retired duplicate ID is a no-op; canonical a.md remains intact.
+        assert reopened.delete_document(b_id) is False
+        assert reopened.get_document_by_id(a_id) is not None
+
+        # Deleting canonical a.md clears all chunks/embeddings, allowing b.md to become canonical.
+        assert reopened.delete_document(a_id) is True
+        assert reopened.list_documents() == []
+        assert reopened.db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 0
+        assert reopened.count_all_embeddings() == 0
+        assert reopened.check_integrity()["is_clean"] is True
+
+        promoted = ingest_file(reopened, b_file, tokenizer=tok)
+        assert promoted.status == "indexed"
+        assert [d.filename for d in reopened.list_documents()] == ["b.md"]
+        assert reopened.check_integrity()["is_clean"] is True

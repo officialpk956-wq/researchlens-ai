@@ -265,12 +265,49 @@ If replacement fails prior to commit (verified via `_before_commit_hook` rollbac
 - `chunk_size=450, overlap=50`: `6` chunks, token counts `[443, 374, 374, 374, 373, 374]`, max with special tokens = `445 <= 512`.
 
 ### Verification Suite Summary
-- `pytest -q`: **96 passed**, 1 upstream Agno 3.3.4 FastAPI OpenAPI warning (`29.47s`).
+- `pytest -q`: **99 passed**, 1 upstream Agno 3.3.4 FastAPI OpenAPI warning.
 - `offline_test.py`: **OFFLINE FIXTURE 9 / 9 passed** (against enriched 24-chunk `data/sample_docs/`).
 - `ruff check .`: **All checks passed!** (0 errors).
 - `ruff format --check .`: **34 files already formatted**.
 - `pip check`: **No broken requirements found.**
 - `sync_colab.py --check`: **SYNC_OK 26** (includes `src/rag/chunking.py`).
+
+---
+
+## 17. Corrective Pass — Duplicate Indexing During Document Replacement
+
+### Defect & Root Cause
+An independent audit discovered that modifying an already-indexed file so its new content matched a different indexed document bypassed canonical-first deduplication. Specifically, `src/rag/ingest.py` previously checked only:
+
+```python
+if existing_by_name is None and existing_by_sha is not None:
+```
+
+When `b.md` already existed in `documents` (`existing_by_name is not None`) and was overwritten with the exact bytes of `a.md` (`existing_by_sha` pointing to `a.md`), the check evaluated to `False` and fell through to the `content_changed` replacement path—creating two active document rows, duplicated chunks, and duplicated embeddings for the same SHA-256 content hash.
+
+### Actual Before-and-After Reproduction Evidence
+Steps: (1) index `a.md` with `"alpha unique"`, (2) index `b.md` with `"beta different"`, (3) overwrite `b.md` with `"alpha unique"`, (4) re-ingest `b.md`.
+
+- **Before fix (`2ab302d`):**
+  - Status sequence: `indexed`, `indexed`, `reindexed`
+  - `documents` table: `[('a.md', 'fc13e'), ('b.md', 'fc13e')]` (2 documents, 2 chunks, 2 embeddings for identical content)
+- **After fix:**
+  - Status sequence: `indexed`, `indexed`, `skipped_duplicate` (`duplicate_detected=True`, `reindex_reason="retired_duplicate_replacement"`, `embeddings_created=0`, `store.encode()` called `0` times)
+  - `documents` table: `[('a.md', 'fc13e')]` (1 document, 1 chunk, 1 embedding, zero stale `"beta different"` text, `store.check_integrity()["is_clean"] == True`)
+
+### Selected Policy vs. Rejected Alternatives
+- **Selected — Option A (Canonical-First Deduplication with Transactional Stale-Document Retirement):**
+  When an existing filename (`b.md`) changes so its `sha256` matches another canonical document (`a.md`), `ingest_file()` transactionally retires `b.md` (deleting its stale embeddings, stale chunks, and document row via `Store.delete_document()`), reuses `a.md`'s existing chunks and embeddings without calling `encode()`, and returns `status="skipped_duplicate"` with `reindex_reason="retired_duplicate_replacement"`.
+  - *Inventory consequence:* `doc_lookup` reflects unique active canonical documents (`count=1, filenames=['a.md']`).
+  - *Deletion consequence:* Deleting canonical `a.md` removes its chunks/embeddings cleanly with zero orphans; re-ingesting `b.md` afterward promotes `b.md` as the new canonical document. Deleting an already-retired duplicate ID is a safe no-op.
+  - *Subsequent content change consequence:* If `b.md` later receives new unique content (`"gamma independent"`), neither `existing_by_name` nor `existing_by_sha` matches, so `b.md` is freshly indexed as an independent document (`['a.md', 'b.md']`).
+- **Rejected — Option B (Filename Alias Mapping Table):** Requires a 4th DuckDB table (`document_aliases`), creates ambiguous `doc_lookup` count semantics (1 vs 2 documents), and requires promotion/cascade logic on canonical deletion.
+- **Rejected — Option C (Independent Logical Metadata Over Shared Content Blobs):** Requires splitting `documents` into logical records + content blobs and makes chunk provenance (`DocumentChunk.filename` and citations) ambiguous when multiple logical documents reference the same chunk.
+
+### Transactional Safety & Read-Only Integrity Diagnostics
+- `Store.delete_document()` executes inside an atomic DuckDB transaction (`BEGIN` -> `DELETE embeddings` -> `DELETE chunks` -> `DELETE documents` -> `COMMIT`, with `ROLLBACK` on failure). Verified via `_before_commit_hook` failure injection that a failed duplicate replacement leaves `b.md`'s prior `"beta different"` state intact and `a.md` untouched.
+- Added read-only `Store.check_integrity()` reporting duplicate `sha256` content hashes, orphaned chunks, orphaned embeddings, `indexed` documents missing compatible embeddings, and `chunk_count` mismatches without ever auto-deleting pre-existing rows.
+- Verified by new automated tests in `tests/test_ingest.py` (`test_existing_document_replaced_with_another_documents_content_no_duplicates`, `test_duplicate_replacement_rollback_reopen_inventory_and_deletion`) and `tests/test_store.py` (`test_check_integrity_detects_anomalies_without_mutating_data`).
 
 ---
 

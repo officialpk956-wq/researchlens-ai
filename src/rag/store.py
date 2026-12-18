@@ -698,7 +698,12 @@ class Store:
             self.db.rollback()
             raise
 
-    def delete_document(self, document_id: str) -> bool:
+    def delete_document(
+        self,
+        document_id: str,
+        *,
+        _before_commit_hook: Callable[[], None] | None = None,
+    ) -> bool:
         """Atomically delete a document along with all its chunks and embeddings."""
         self.db.begin()
         try:
@@ -718,11 +723,94 @@ class Store:
             )
             self.db.execute("DELETE FROM chunks WHERE document_id = ?", [document_id])
             self.db.execute("DELETE FROM documents WHERE document_id = ?", [document_id])
+            if _before_commit_hook is not None:
+                _before_commit_hook()
             self.db.commit()
             return True
         except Exception:
             self.db.rollback()
             raise
+
+    def check_integrity(
+        self,
+        embedding_model: str | None = None,
+        embedding_dimension: int | None = None,
+    ) -> dict[str, object]:
+        """Run read-only integrity diagnostics without mutating any stored data."""
+        model = self.embedding_model if embedding_model is None else embedding_model
+        dim = self.embedding_dimension if embedding_dimension is None else embedding_dimension
+
+        dup_rows = self.db.execute(
+            """
+            SELECT sha256, filename
+            FROM documents
+            WHERE sha256 IN (
+                SELECT sha256 FROM documents GROUP BY sha256 HAVING COUNT(*) > 1
+            )
+            ORDER BY sha256 ASC, filename ASC
+            """
+        ).fetchall()
+        duplicate_content_hashes: dict[str, list[str]] = {}
+        for digest, fname in dup_rows:
+            duplicate_content_hashes.setdefault(str(digest), []).append(str(fname))
+
+        orphan_chunk_row = self.db.execute(
+            """
+            SELECT COUNT(*)
+            FROM chunks c
+            LEFT JOIN documents d ON d.document_id = c.document_id
+            WHERE d.document_id IS NULL
+            """
+        ).fetchone()
+        orphaned_chunks = int(orphan_chunk_row[0]) if orphan_chunk_row else 0
+        orphaned_embeddings = self.count_orphaned_embeddings()
+
+        missing_emb_rows = self.db.execute(
+            """
+            SELECT d.filename
+            FROM documents d
+            WHERE d.ingestion_status = 'indexed'
+              AND (
+                  SELECT COUNT(*)
+                  FROM embeddings e
+                  JOIN chunks c ON c.chunk_id = e.chunk_id
+                  WHERE c.document_id = d.document_id
+                    AND e.embedding_model = ?
+                    AND e.embedding_dimension = ?
+              ) < d.chunk_count
+            ORDER BY d.filename ASC
+            """,
+            [model, dim],
+        ).fetchall()
+        indexed_missing_embeddings = [str(r[0]) for r in missing_emb_rows]
+
+        mismatch_rows = self.db.execute(
+            """
+            SELECT d.filename
+            FROM documents d
+            WHERE d.chunk_count != (
+                SELECT COUNT(*) FROM chunks c WHERE c.document_id = d.document_id
+            )
+            ORDER BY d.filename ASC
+            """
+        ).fetchall()
+        chunk_count_mismatches = [str(r[0]) for r in mismatch_rows]
+
+        is_clean = (
+            not duplicate_content_hashes
+            and orphaned_chunks == 0
+            and orphaned_embeddings == 0
+            and not indexed_missing_embeddings
+            and not chunk_count_mismatches
+        )
+        return {
+            "is_clean": is_clean,
+            "duplicate_content_hashes": duplicate_content_hashes,
+            "orphaned_chunks": orphaned_chunks,
+            "orphaned_embeddings": orphaned_embeddings,
+            "indexed_missing_embeddings": indexed_missing_embeddings,
+            "chunk_count_mismatches": chunk_count_mismatches,
+        }
 
     def encode(self, texts: list[str], query: bool = False) -> list[list[float]]:
         """Encode text strings using either the loaded embedding model or offline hash fixture."""

@@ -173,3 +173,57 @@ def test_pre_phase2_legacy_schema_raises_non_destructive_error(tmp_path: Path) -
     rows = verify_conn.execute("SELECT id, filename FROM documents").fetchall()
     verify_conn.close()
     assert rows == [("legacy-1", "old.md")]
+
+
+def test_check_integrity_detects_anomalies_without_mutating_data(tmp_path: Path) -> None:
+    """Verify read-only integrity diagnostic reports duplicates, orphans, and mismatches."""
+    tok = DeterministicTestTokenizer()
+    a_file = tmp_path / "a.md"
+    a_file.write_text("integrity test content", encoding="utf-8")
+
+    with Store(":memory:", offline=True) as store:
+        res = ingest_file(store, a_file, tokenizer=tok)
+        assert res.status == "indexed"
+        clean = store.check_integrity()
+        assert clean["is_clean"] is True
+
+        a_meta = store.get_document_by_filename("a.md")
+        assert a_meta is not None
+        now = a_meta.created_at
+
+        # Manually inject anomalies via SQL to test diagnostic detection (without auto-deleting):
+        # 1. Duplicate sha256 doc with declared chunk_count=1 and 0 chunks (mismatch + missing emb)
+        store.db.execute(
+            """
+            INSERT INTO documents VALUES (?, 'dup.md', 'md', ?, NULL, 1, 'fp', 'indexed', ?, ?)
+            """,
+            ["dup-doc-id", a_meta.sha256, now, now],
+        )
+        # 2. Orphaned chunk
+        store.db.execute(
+            """
+            INSERT INTO chunks VALUES (
+                'orphan-chunk', 'missing-doc', 0, 'orphan', NULL, NULL, '', 1, 0, 6, ?, 'fp'
+            )
+            """,
+            ["d" * 64],
+        )
+        # 3. Orphaned embedding
+        vec_json = "[" + ",".join(["0.0"] * 384) + "]"
+        store.db.execute(
+            """
+            INSERT INTO embeddings VALUES ('missing-chunk', 'offline-hash-v1', 384, ?::FLOAT[384])
+            """,
+            [vec_json],
+        )
+
+        report = store.check_integrity()
+        assert report["is_clean"] is False
+        assert report["duplicate_content_hashes"] == {a_meta.sha256: ["a.md", "dup.md"]}
+        assert report["orphaned_chunks"] == 1
+        assert report["orphaned_embeddings"] == 1
+        assert report["indexed_missing_embeddings"] == ["dup.md"]
+        assert report["chunk_count_mismatches"] == ["dup.md"]
+
+        # Confirm diagnostic is strictly read-only (did not delete injected rows).
+        assert store.db.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 2
