@@ -206,3 +206,33 @@ Executed locally on Windows CPU via `.venv\Scripts\python.exe -m eval.retrieval_
 Our Phase 3 baseline results **already provide concrete evidence** for evaluating DuckDB FTS BM25 + Reciprocal Rank Fusion (`k=60`) in a subsequent phase:
 - `technical_identifier` Recall@4 (`0.7500`) and MRR (`0.6250`) lagged all semantic/factual categories due to `R13` (`MARGIN_M`) and `R12` (`LR_BASE`).
 - Hybrid retrieval should be promoted only when controlled before/after evaluation on `eval/retrieval_queries.json` demonstrates measurable gains in `technical_identifier` Recall@4 / MRR without regressing `semantic_paraphrase` or `multi_document` coverage.
+
+---
+
+## 21. Corrective Verification Pass — Cutoff-Aware Metrics & Offline Cached Loading
+
+### Metric Labelling Defect & Root Cause
+In commit `2b83bbd`, `eval/retrieval_eval.py` accepted configurable `--candidate-top-k` and `--final-top-k` flags, but hardcoded `@4` field names (`recall_at_4`, `hit_rate_at_4`, `multi_document_coverage_at_4`) and `@4` summary labels. Running `--backend fixture --final-top-k 1` produced misleading output (`Recall@4=0.2609 | Hit@4=0.3043 | MultiDocCov@4=0.0000`) even though only 1 result was selected.
+
+### Corrected Metric Contract & Truncated MRR Definition
+- **Machine-readable contract:** `config`, `aggregate_metrics`, `metrics_by_category`, and `per_query_results` now record explicit `evaluation_cutoff`, `candidate_top_k`, `final_top_k`, `available_result_count`, `recall_at_1`, `recall_at_k`, `mrr_at_k`, `hit_rate_at_k`, and `multi_document_coverage_at_k`, plus `reproducibility.dataset_sha256` and `reproducibility.corpus_fingerprint`.
+- **Truncated `MRR@K`:** Explicitly defined and labelled as truncated Mean Reciprocal Rank over the selected top-K results; relevant passages ranked beyond `K` contribute `0.0`.
+- **Boundary validation:** `candidate_top_k <= 0`, `final_top_k <= 0`, and `final_top_k > candidate_top_k` raise `ValueError` (CLI exit code `2`) rather than being silently adjusted.
+- **Human-readable output:** Dynamically renders `@K` (`Recall@1 | Hit@1 | MRR@1 | MultiDocCov@1` with no duplicate `Recall@1` when `K=1`; `Recall@1 | Recall@K | Hit@K | MRR@K | MultiDocCov@K` for `K > 1`).
+
+### Before vs. After Example (`--backend fixture --final-top-k 1`)
+- **Before (`2b83bbd`):** `Recall@1=0.2609 | Recall@4=0.2609 | MRR=0.3043 | Hit@4=0.3043 | MultiDocCov@4=0.0000`
+- **After:** `Metrics (K=1): Recall@1=0.2609 | Hit@1=0.3043 | MRR@1=0.3043 | MultiDocCov@1=0.0000`
+
+### Actual Fixture Sweep Across K = 1, 2, 4, 8 (`candidate_top_k = 10`)
+| Cutoff (K) | Recall@1 | Recall@K | Hit@K | MRR@K | MultiDocCov@K |
+|---:|---:|---:|---:|---:|---:|
+| `1` | 0.2609 | 0.2609 | 0.3043 | 0.3043 | 0.0000 |
+| `2` | 0.2609 | 0.4783 | 0.5217 | 0.4130 | 0.2500 |
+| `4` | 0.2609 | 0.6739 | 0.6957 | 0.4674 | 0.5000 |
+| `8` | 0.2609 | 0.8261 | 0.8261 | 0.4888 | 1.0000 |
+
+### Offline / Cached Model Loading (`local_files_only`)
+- **Investigation:** When `local_files_only=False` (Hugging Face default), `SentenceTransformer` and `AutoTokenizer` issue metadata HEAD requests over `httpx` even when model weights are already cached locally. In restricted audit environments with a SOCKS proxy env var and no `socksio` package, those metadata checks fail.
+- **Resolution:** Added explicit `local_files_only: bool | None = None` support to `BGEEmbeddingService`, `load_hf_tokenizer()`, and `eval/retrieval_eval.py --local-files-only` (also honoring standard `HF_HUB_OFFLINE=1` / `TRANSFORMERS_OFFLINE=1`). Cached weights load cleanly offline with zero network calls; missing cached files raise an explicit `EmbeddingError` without silent fixture fallback, proxy mutation, TLS weakening, or extra dependencies.
+- **Preserved baseline:** Real BGE `K=4` evaluation remains identical (`Recall@1=0.7391`, `Recall@4=0.9565`, `Hit@4=0.9565`, `MRR@4=0.8804`, `MultiDocCov@4=1.0000`; `R13` `MARGIN_M` remains a genuine baseline miss).

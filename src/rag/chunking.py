@@ -13,6 +13,7 @@ normalized text of the source document (or normalized page text for page-scoped 
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from dataclasses import dataclass
 from functools import lru_cache
@@ -101,11 +102,21 @@ class DeterministicTestTokenizer:
 class HuggingFaceTokenizerAdapter:
     """Adapter around a Hugging Face fast tokenizer (loads tokenizer files only, no weights)."""
 
-    def __init__(self, model_name: str, hf_tokenizer: object | None = None) -> None:
+    def __init__(
+        self,
+        model_name: str,
+        hf_tokenizer: object | None = None,
+        *,
+        local_files_only: bool = False,
+    ) -> None:
         if hf_tokenizer is None:
             from transformers import AutoTokenizer
 
-            hf_tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
+            hf_tokenizer = AutoTokenizer.from_pretrained(
+                model_name,
+                use_fast=True,
+                local_files_only=local_files_only,
+            )
         self._tokenizer = hf_tokenizer
         self._tokenizer_id = model_name
         raw_max = getattr(self._tokenizer, "model_max_length", 512)
@@ -163,10 +174,25 @@ class HuggingFaceTokenizerAdapter:
         return [(int(s), int(e)) for s, e in raw_offsets if int(e) > int(s)]
 
 
-@lru_cache(maxsize=4)
-def load_hf_tokenizer(model_name: str) -> HuggingFaceTokenizerAdapter:
+def _env_offline_enabled() -> bool:
+    return os.getenv("HF_HUB_OFFLINE", "").strip() == "1" or (
+        os.getenv("TRANSFORMERS_OFFLINE", "").strip() == "1"
+    )
+
+
+@lru_cache(maxsize=8)
+def _load_hf_tokenizer_cached(
+    model_name: str, local_files_only: bool
+) -> HuggingFaceTokenizerAdapter:
+    return HuggingFaceTokenizerAdapter(model_name=model_name, local_files_only=local_files_only)
+
+
+def load_hf_tokenizer(
+    model_name: str, *, local_files_only: bool | None = None
+) -> HuggingFaceTokenizerAdapter:
     """Load and cache the Hugging Face tokenizer for ``model_name`` (no model weights)."""
-    return HuggingFaceTokenizerAdapter(model_name=model_name)
+    offline_flag = _env_offline_enabled() if local_files_only is None else local_files_only
+    return _load_hf_tokenizer_cached(model_name, offline_flag)
 
 
 @dataclass(frozen=True)

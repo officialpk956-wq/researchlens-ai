@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -131,6 +132,7 @@ class BGEEmbeddingService:
         batch_size: int = DEFAULT_BATCH_SIZE,
         query_prefix: str | None = None,
         normalize_embeddings: bool = True,
+        local_files_only: bool | None = None,
         tokenizer: TokenizerAdapter | None = None,
         _model_override: object | None = None,
     ) -> None:
@@ -144,6 +146,14 @@ class BGEEmbeddingService:
         self.device = device
         self.batch_size = batch_size
         self.normalize_embeddings = normalize_embeddings
+        self.local_files_only = (
+            (
+                os.getenv("HF_HUB_OFFLINE", "").strip() == "1"
+                or os.getenv("TRANSFORMERS_OFFLINE", "").strip() == "1"
+            )
+            if local_files_only is None
+            else local_files_only
+        )
         self.query_prefix = (
             BGE_QUERY_PREFIX
             if query_prefix is None and "bge-" in model_name.lower()
@@ -171,11 +181,17 @@ class BGEEmbeddingService:
                 self.model_name,
                 device=self.device,
                 trust_remote_code=False,
+                local_files_only=self.local_files_only,
             )
         except Exception as exc:
+            mode_note = (
+                " (local_files_only=True; ensure model files are pre-cached locally)"
+                if self.local_files_only
+                else ""
+            )
             raise EmbeddingError(
                 f"Failed to load real embedding model {self.model_name!r} on device "
-                f"{self.device!r}: {exc}. Offline fixture fallback is disabled."
+                f"{self.device!r}{mode_note}: {exc}. Offline fixture fallback is disabled."
             ) from exc
 
         self._sync_model_metadata(model)
@@ -209,7 +225,7 @@ class BGEEmbeddingService:
                 self.model_name,
                 hf_tokenizer=_MODEL_CACHE[cache_key].tokenizer,  # type: ignore[attr-defined]
             )
-        return load_hf_tokenizer(self.model_name)
+        return load_hf_tokenizer(self.model_name, local_files_only=self.local_files_only)
 
     def get_model_identity(self) -> EmbeddingModelIdentity:
         tokenizer = self.get_tokenizer()

@@ -9,6 +9,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import statistics
@@ -146,10 +147,14 @@ def score_query_results(
     *,
     k: int = 4,
 ) -> dict[str, object]:
-    """Compute Recall@1, Recall@k, MRR, Hit@k, and multi-document coverage for one query.
+    """Compute Recall@1, Recall@K, truncated MRR@K, Hit@K, and multi-doc coverage@K.
 
+    All ranking metrics are strictly truncated at cutoff ``k``: relevant passages ranked
+    beyond ``k`` contribute ``0.0`` to ``mrr_at_k``, ``recall_at_k``, and ``hit_rate_at_k``.
     Overlapping chunks matching the same ``evidence_id`` are credited at most once.
     """
+    if k <= 0:
+        raise ValueError(f"Evaluation cutoff k must be positive, got {k}")
     total_units = len(gold_unit_chunks)
     if total_units == 0:
         raise ValueError("Cannot compute ranking metrics with zero gold evidence units")
@@ -164,7 +169,7 @@ def score_query_results(
     matched_1 = _matched_units(top_1)
     matched_k = _matched_units(top_k)
 
-    # First relevant rank across returned results (1-indexed)
+    # Truncated MRR@K: only results within top_k contribute; outside top_k contributes 0.0.
     all_relevant_ids: set[str] = set().union(*gold_unit_chunks.values())
     first_rank: int | None = None
     for rank, chunk in enumerate(top_k, start=1):
@@ -172,19 +177,23 @@ def score_query_results(
             first_rank = rank
             break
 
-    mrr = 1.0 / first_rank if first_rank is not None else 0.0
+    mrr_at_k = 1.0 / first_rank if first_rank is not None else 0.0
     required_files = set(gold_unit_files.values())
     covered_files = {gold_unit_files[uid] for uid in matched_k}
     all_docs_covered = required_files.issubset(covered_files) and len(matched_k) == total_units
 
     return {
+        "evaluation_cutoff": k,
+        "available_result_count": len(top_k),
         "recall_at_1": len(matched_1) / total_units,
         "recall_at_k": len(matched_k) / total_units,
-        "mrr": mrr,
-        "hit_at_k": 1.0 if matched_k else 0.0,
+        "mrr_at_k": mrr_at_k,
+        "hit_rate_at_k": 1.0 if matched_k else 0.0,
         "first_relevant_rank": first_rank,
+        "gold_evidence_ids": sorted(gold_unit_chunks),
         "matched_evidence_ids": sorted(matched_k),
         "missing_evidence_ids": sorted(set(gold_unit_chunks) - matched_k),
+        "retrieved_chunk_ids": [c.chunk_id for c in top_k],
         "all_required_evidence_found": all_docs_covered,
     }
 
@@ -208,6 +217,7 @@ def run_retrieval_evaluation(
     chunk_overlap: int | None = None,
     candidate_top_k: int | None = None,
     final_top_k: int | None = None,
+    local_files_only: bool | None = None,
     db_path: Path | None = None,
     output_path: Path | None = None,
 ) -> dict[str, object]:
@@ -218,6 +228,24 @@ def run_retrieval_evaluation(
     eff_cand_k = cfg.vector_top_k if candidate_top_k is None else candidate_top_k
     eff_final_k = cfg.final_top_k if final_top_k is None else final_top_k
 
+    # Strict configuration boundary validation (never silently adjust invalid cutoffs).
+    if eff_chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {eff_chunk_size}")
+    if eff_chunk_overlap < 0 or eff_chunk_overlap >= eff_chunk_size:
+        raise ValueError(
+            f"chunk_overlap ({eff_chunk_overlap}) must satisfy "
+            f"0 <= chunk_overlap < chunk_size ({eff_chunk_size})"
+        )
+    if eff_cand_k <= 0:
+        raise ValueError(f"candidate_top_k must be positive, got {eff_cand_k}")
+    if eff_final_k <= 0:
+        raise ValueError(f"final_top_k must be positive, got {eff_final_k}")
+    if eff_final_k > eff_cand_k:
+        raise ValueError(
+            f"final_top_k ({eff_final_k}) cannot exceed candidate_top_k ({eff_cand_k})"
+        )
+
+    dataset_sha256 = hashlib.sha256(dataset_path.read_bytes()).hexdigest()
     cases = load_eval_dataset(dataset_path)
 
     # 1. Initialize backend & measure cold model load time separately from warm query latency.
@@ -229,6 +257,7 @@ def run_retrieval_evaluation(
             model_name=cfg.embedding_model,
             expected_dimension=cfg.embedding_dimension,
             device="cpu",
+            local_files_only=local_files_only,
         )
         # Warm-load model now so query latency reflects warm inference.
         service._get_model()
@@ -240,7 +269,7 @@ def run_retrieval_evaluation(
     tokenizer = (
         DeterministicTestTokenizer()
         if identity.is_fixture
-        else load_hf_tokenizer(identity.model_name)
+        else load_hf_tokenizer(identity.model_name, local_files_only=local_files_only)
     )
 
     tmp_ctx = tempfile.TemporaryDirectory() if db_path is None else None
@@ -281,6 +310,20 @@ def run_retrieval_evaluation(
 
             docs = store.list_documents()
             total_chunks = sum(d.chunk_count for d in docs)
+            corpus_digest_payload = json.dumps(
+                [
+                    {
+                        "filename": d.filename,
+                        "sha256": d.sha256,
+                        "ingestion_fingerprint": d.ingestion_fingerprint,
+                        "chunk_count": d.chunk_count,
+                    }
+                    for d in docs
+                ],
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            corpus_fingerprint = hashlib.sha256(corpus_digest_payload.encode("utf-8")).hexdigest()
 
             # 4. Run each retrieval query.
             answerable_rows: list[dict[str, object]] = []
@@ -360,15 +403,16 @@ def run_retrieval_evaluation(
             cat_rows = [r for r in answerable_rows if r["category"] == cat]
             by_category[cat] = {
                 "count": len(cat_rows),
+                "evaluation_cutoff": eff_final_k,
                 "recall_at_1": round(
                     sum(float(r["recall_at_1"]) for r in cat_rows) / len(cat_rows), 4
                 ),
-                "recall_at_4": round(
+                "recall_at_k": round(
                     sum(float(r["recall_at_k"]) for r in cat_rows) / len(cat_rows), 4
                 ),
-                "mrr": round(sum(float(r["mrr"]) for r in cat_rows) / len(cat_rows), 4),
-                "hit_rate_at_4": round(
-                    sum(float(r["hit_at_k"]) for r in cat_rows) / len(cat_rows), 4
+                "mrr_at_k": round(sum(float(r["mrr_at_k"]) for r in cat_rows) / len(cat_rows), 4),
+                "hit_rate_at_k": round(
+                    sum(float(r["hit_rate_at_k"]) for r in cat_rows) / len(cat_rows), 4
                 ),
             }
 
@@ -385,7 +429,14 @@ def run_retrieval_evaluation(
                 "chunk_overlap": eff_chunk_overlap,
                 "candidate_top_k": eff_cand_k,
                 "final_top_k": eff_final_k,
+                "evaluation_cutoff": eff_final_k,
                 "retrieval_mode": "vector",
+                "mrr_definition": f"truncated_at_k (K={eff_final_k}; outside top-K contributes 0)",
+            },
+            "reproducibility": {
+                "dataset_path": str(dataset_path.name),
+                "dataset_sha256": dataset_sha256,
+                "corpus_fingerprint": corpus_fingerprint,
             },
             "corpus_stats": {
                 "documents_count": len(docs),
@@ -399,17 +450,20 @@ def run_retrieval_evaluation(
                 "embedding_summary": embed_summary,
             },
             "aggregate_metrics": {
+                "evaluation_cutoff": eff_final_k,
+                "candidate_top_k": eff_cand_k,
+                "final_top_k": eff_final_k,
                 "recall_at_1": round(
                     sum(float(r["recall_at_1"]) for r in answerable_rows) / n_ans, 4
                 ),
-                "recall_at_4": round(
+                "recall_at_k": round(
                     sum(float(r["recall_at_k"]) for r in answerable_rows) / n_ans, 4
                 ),
-                "mrr": round(sum(float(r["mrr"]) for r in answerable_rows) / n_ans, 4),
-                "hit_rate_at_4": round(
-                    sum(float(r["hit_at_k"]) for r in answerable_rows) / n_ans, 4
+                "mrr_at_k": round(sum(float(r["mrr_at_k"]) for r in answerable_rows) / n_ans, 4),
+                "hit_rate_at_k": round(
+                    sum(float(r["hit_rate_at_k"]) for r in answerable_rows) / n_ans, 4
                 ),
-                "multi_document_coverage_at_4": round(multi_cov, 4),
+                "multi_document_coverage_at_k": round(multi_cov, 4),
             },
             "metrics_by_category": by_category,
             "performance_ms": {
@@ -436,56 +490,84 @@ def run_retrieval_evaluation(
             tmp_ctx.cleanup()
 
 
-def _print_summary(report: dict[str, object]) -> None:
+def format_summary(report: dict[str, object]) -> str:
+    """Format a human-readable evaluation summary using the actual configured cutoff K."""
     mode = report["evaluation_mode"]
     identity = report["model_identity"]
+    cfg = report["config"]
     stats = report["corpus_stats"]
     agg = report["aggregate_metrics"]
     perf = report["performance_ms"]
+    k = int(agg["evaluation_cutoff"])
 
-    print(f"=== RETRIEVAL EVALUATION ({mode}) ===", flush=True)
-    print(
-        f"Model: {identity['model_name']} "
-        f"(dim={identity['embedding_dimension']}, rev={identity['model_revision']})",
-        flush=True,
-    )
-    print(
-        f"Corpus: {stats['documents_count']} docs, {stats['total_chunks']} chunks | "
-        f"Questions: {stats['total_questions']} ({stats['answerable_questions']} answerable, "
-        f"{stats['unsupported_questions']} unsupported) | "
-        f"Gold units: {stats['total_gold_evidence_units']}",
-        flush=True,
-    )
-    print(
-        f"Metrics: Recall@1={agg['recall_at_1']:.4f} | Recall@4={agg['recall_at_4']:.4f} | "
-        f"MRR={agg['mrr']:.4f} | Hit@4={agg['hit_rate_at_4']:.4f} | "
-        f"MultiDocCov@4={agg['multi_document_coverage_at_4']:.4f}",
-        flush=True,
-    )
-    print(
+    lines: list[str] = [
+        f"=== RETRIEVAL EVALUATION ({mode}) ===",
+        (
+            f"Model: {identity['model_name']} "
+            f"(dim={identity['embedding_dimension']}, rev={identity['model_revision']})"
+        ),
+        (
+            f"Cutoffs: candidate_top_k={cfg['candidate_top_k']} | "
+            f"final_top_k={cfg['final_top_k']} | evaluation_cutoff={k}"
+        ),
+        (
+            f"Corpus: {stats['documents_count']} docs, {stats['total_chunks']} chunks | "
+            f"Questions: {stats['total_questions']} ({stats['answerable_questions']} answerable, "
+            f"{stats['unsupported_questions']} unsupported) | "
+            f"Gold units: {stats['total_gold_evidence_units']}"
+        ),
+    ]
+
+    if k == 1:
+        metrics_line = (
+            f"Metrics (K=1): Recall@1={agg['recall_at_1']:.4f} | "
+            f"Hit@1={agg['hit_rate_at_k']:.4f} | "
+            f"MRR@1={agg['mrr_at_k']:.4f} | "
+            f"MultiDocCov@1={agg['multi_document_coverage_at_k']:.4f}"
+        )
+    else:
+        metrics_line = (
+            f"Metrics (K={k}): Recall@1={agg['recall_at_1']:.4f} | "
+            f"Recall@{k}={agg['recall_at_k']:.4f} | "
+            f"Hit@{k}={agg['hit_rate_at_k']:.4f} | "
+            f"MRR@{k}={agg['mrr_at_k']:.4f} | "
+            f"MultiDocCov@{k}={agg['multi_document_coverage_at_k']:.4f}"
+        )
+    lines.append(metrics_line)
+    lines.append(
         f"Latency: cold_load={perf['cold_model_load_ms']:.1f}ms | "
         f"doc_embed={perf['document_embedding_ms']:.1f}ms | "
         f"warm_mean={perf['warm_query_mean_ms']:.2f}ms | "
         f"warm_median={perf['warm_query_median_ms']:.2f}ms | "
-        f"warm_p95={perf['warm_query_p95_ms']:.2f}ms",
-        flush=True,
+        f"warm_p95={perf['warm_query_p95_ms']:.2f}ms"
     )
+
     for row in report["per_query_results"]:
         status_tag = "PASS" if row["recall_at_k"] == 1.0 else "MISS"
-        print(
-            f"  [{status_tag}] {row['id']} ({row['category']}): "
-            f"R@1={row['recall_at_1']:.2f} R@4={row['recall_at_k']:.2f} "
-            f"MRR={row['mrr']:.2f} rank={row['first_relevant_rank']} "
-            f"top1={row['top_results'][0]['filename'] if row['top_results'] else 'none'}",
-            flush=True,
+        top1_file = row["top_results"][0]["filename"] if row["top_results"] else "none"
+        if k == 1:
+            score_part = f"R@1={row['recall_at_1']:.2f} MRR@1={row['mrr_at_k']:.2f}"
+        else:
+            score_part = (
+                f"R@1={row['recall_at_1']:.2f} R@{k}={row['recall_at_k']:.2f} "
+                f"MRR@{k}={row['mrr_at_k']:.2f}"
+            )
+        lines.append(
+            f"  [{status_tag}] {row['id']} ({row['category']}): {score_part} "
+            f"rank={row['first_relevant_rank']} avail={row['available_result_count']} "
+            f"top1={top1_file}"
         )
+
     for row in report["unsupported_query_results"]:
-        print(
-            f"  [UNSUP] {row['id']}: top1_score={row['top_1_score']} "
-            f"top1={row['top_results'][0]['filename'] if row['top_results'] else 'none'}",
-            flush=True,
-        )
-    print("RETRIEVAL_EVAL_OK", flush=True)
+        top1_file = row["top_results"][0]["filename"] if row["top_results"] else "none"
+        lines.append(f"  [UNSUP] {row['id']}: top1_score={row['top_1_score']} top1={top1_file}")
+
+    lines.append("RETRIEVAL_EVAL_OK")
+    return "\n".join(lines)
+
+
+def _print_summary(report: dict[str, object]) -> None:
+    print(format_summary(report), flush=True)
 
 
 def main() -> None:
@@ -496,20 +578,30 @@ def main() -> None:
     parser.add_argument("--candidate-top-k", type=int, default=None)
     parser.add_argument("--final-top-k", type=int, default=None)
     parser.add_argument(
+        "--local-files-only",
+        action="store_true",
+        default=None,
+        help="Load cached Hugging Face model/tokenizer files only without network requests.",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
         default=ROOT / "tmp" / "retrieval_eval_report.json",
     )
     args = parser.parse_args()
 
-    report = run_retrieval_evaluation(
-        backend=args.backend,
-        chunk_size=args.chunk_size,
-        chunk_overlap=args.chunk_overlap,
-        candidate_top_k=args.candidate_top_k,
-        final_top_k=args.final_top_k,
-        output_path=args.output,
-    )
+    try:
+        report = run_retrieval_evaluation(
+            backend=args.backend,
+            chunk_size=args.chunk_size,
+            chunk_overlap=args.chunk_overlap,
+            candidate_top_k=args.candidate_top_k,
+            final_top_k=args.final_top_k,
+            local_files_only=args.local_files_only,
+            output_path=args.output,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     _print_summary(report)
 
 

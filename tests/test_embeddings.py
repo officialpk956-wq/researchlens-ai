@@ -195,3 +195,20 @@ def test_real_bge_small_model_encoding_and_process_reuse() -> None:
     sim_acc = float(np.dot(q_vec, doc_vecs[0]))
     sim_norm = float(np.dot(q_vec, doc_vecs[1]))
     assert sim_acc > sim_norm
+
+
+def test_local_files_only_cached_load_and_missing_model_failure() -> None:
+    """Verify local_files_only=True loads cached BGE offline and fails clearly if uncached."""
+    cached_svc = BGEEmbeddingService(BGE_SMALL_MODEL, device="cpu", local_files_only=True)
+    vec = cached_svc.encode_query("What accuracy did the baseline achieve?")
+    assert len(vec) == 384
+    assert math.isclose(float(np.linalg.norm(vec)), 1.0, abs_tol=1e-3)
+
+    missing_svc = BGEEmbeddingService(
+        "nonexistent-org-xyz/not-cached-offline-model",
+        device="cpu",
+        local_files_only=True,
+        tokenizer=DeterministicTestTokenizer(),
+    )
+    with pytest.raises(EmbeddingError, match="local_files_only=True"):
+        missing_svc.encode_query("offline query")
