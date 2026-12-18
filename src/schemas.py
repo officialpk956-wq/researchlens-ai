@@ -12,8 +12,24 @@ ToolName = Literal["search_documents", "calculator", "doc_lookup"]
 ScoreType = Literal["cosine", "bm25", "rrf", "rerank"]
 RetrievalPath = Literal["none", "vector", "bm25", "hybrid", "hybrid_rerank"]
 ResponseStatus = Literal["answered", "insufficient_evidence", "clarification_needed", "error"]
-LookupOperation = Literal["list", "count", "details"]
+LookupOperation = Literal["list", "count", "details", "exists"]
 DocumentReadinessStatus = Literal["indexed", "awaiting_embeddings"]
+EvidenceStatus = Literal[
+    "supported",
+    "partial",
+    "insufficient_evidence",
+    "conflicting_evidence",
+    "invalid_evidence",
+    "calculation_undefined",
+]
+CalculationOperation = Literal[
+    "absolute_difference",
+    "relative_percentage_change",
+    "addition",
+    "subtraction",
+    "ratio",
+]
+MetricDirection = Literal["higher_is_better", "lower_is_better", "neutral"]
 IngestionOperationStatus = Literal[
     "indexed",
     "awaiting_embeddings",
@@ -253,6 +269,9 @@ class ExtractedFact(BaseModel):
     value: float | int | str
     unit: str = ""
     source_chunk: str = Field(min_length=1)
+    quote: str | None = Field(default=None, min_length=1)
+    context: str = ""
+    metric_direction: MetricDirection | None = None
 
 
 class ResearchResult(BaseModel):
@@ -304,6 +323,7 @@ class CalculatorInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expression: str = Field(min_length=1, max_length=200)
+    precision: int | None = Field(default=None, ge=0, le=12)
 
     @field_validator("expression")
     @classmethod
@@ -319,9 +339,28 @@ class CalculatorOutput(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    success: bool = True
     expression: str = Field(min_length=1)
-    value: float = Field(allow_inf_nan=False)
-    formatted: str = Field(min_length=1)
+    value: float | None = Field(default=None, allow_inf_nan=False)
+    formatted: str | None = Field(default=None, min_length=1)
+    error_code: str | None = None
+    error_message: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_calculator_state(self) -> CalculatorOutput:
+        if self.success:
+            if self.value is None or self.formatted is None:
+                raise ValueError(
+                    "Successful CalculatorOutput requires non-null value and formatted"
+                )
+            if self.error_code is not None or self.error_message is not None:
+                raise ValueError("Successful CalculatorOutput cannot carry error fields")
+        else:
+            if self.value is not None or self.formatted is not None:
+                raise ValueError("Failed CalculatorOutput must not carry value or formatted result")
+            if not self.error_code or not self.error_message:
+                raise ValueError("Failed CalculatorOutput requires error_code and error_message")
+        return self
 
 
 class DocumentLookupInput(BaseModel):
@@ -330,7 +369,9 @@ class DocumentLookupInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     operation: LookupOperation = "list"
+    document_id: str | None = None
     filename_filter: str | None = None
+    include_unready: bool = True
 
 
 class DocumentLookupOutput(BaseModel):
@@ -338,10 +379,17 @@ class DocumentLookupOutput(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    success: bool = True
     operation: LookupOperation
     count: int = Field(ge=0)
+    total_count: int = Field(default=0, ge=0)
+    ready_count: int = Field(default=0, ge=0)
+    awaiting_embeddings_count: int = Field(default=0, ge=0)
+    exists: bool | None = None
     filenames: list[str] = Field(default_factory=list)
     documents: list[DocumentMetadata] = Field(default_factory=list)
+    error_code: str | None = None
+    error_message: str | None = None
 
 
 class ExecutionMetrics(BaseModel):
@@ -464,3 +512,92 @@ class RetrievalResult(BaseModel):
         if self.selected_count != len(self.selected_chunks):
             raise ValueError("selected_count must match len(selected_chunks)")
         return self
+
+
+class CandidateCitation(BaseModel):
+    """Unverified citation candidate proposed before deterministic validation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    chunk_id: str = Field(min_length=1)
+    quote: str = Field(min_length=1)
+    document_id: str | None = None
+    filename: str | None = None
+    page_start: int | None = None
+
+
+class ValidatedCitation(BaseModel):
+    """Deterministically verified citation built strictly from trusted stored/retrieved data."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(pattern=r"^\[C\d+\]$")
+    chunk_id: str = Field(min_length=1)
+    document_id: str = Field(min_length=1)
+    filename: str = Field(min_length=1)
+    chunk_index: int | None = Field(default=None, ge=0)
+    page_start: int | None = Field(default=None, ge=1)
+    page_end: int | None = Field(default=None, ge=1)
+    section: str = ""
+    score: float = Field(allow_inf_nan=False)
+    score_type: ScoreType
+    quote: str = Field(min_length=1)
+    full_text: str = Field(min_length=1)
+    display_excerpt: str = Field(min_length=1)
+
+
+class EvidenceValidationResult(BaseModel):
+    """Deterministic validation outcome for proposed citations and extracted numerical facts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: EvidenceStatus
+    valid_citations: list[ValidatedCitation] = Field(default_factory=list)
+    valid_facts: list[ExtractedFact] = Field(default_factory=list)
+    rejected_reasons: list[str] = Field(default_factory=list)
+    missing_requirements: list[str] = Field(default_factory=list)
+    conflicts: list[str] = Field(default_factory=list)
+
+
+class CalculationPlan(BaseModel):
+    """Approved structured calculation plan referencing validated ExtractedFact names."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    operation: CalculationOperation
+    operand_names: list[str] = Field(min_length=2, max_length=2)
+    expected_unit: str | None = None
+    precision: int = Field(default=4, ge=0, le=12)
+
+
+class GroundedCalculationResult(BaseModel):
+    """Provenance-preserving output of a grounded calculation over validated numerical facts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: EvidenceStatus
+    operation: CalculationOperation
+    formula: str | None = None
+    expression: str | None = None
+    value: float | None = Field(default=None, allow_inf_nan=False)
+    formatted: str | None = None
+    result_unit: str = ""
+    absolute_difference: float | None = Field(default=None, allow_inf_nan=False)
+    absolute_difference_unit: str = ""
+    operands: list[ExtractedFact] = Field(default_factory=list)
+    citations: list[ValidatedCitation] = Field(default_factory=list)
+    explanation: str = Field(min_length=1)
+    error_code: str | None = None
+    error_message: str | None = None
+
+
+class ToolExecutionRecord(BaseModel):
+    """Structured telemetry record for a single deterministic tool invocation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tool_name: ToolName
+    success: bool
+    latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    summary: str = Field(min_length=1)
+    error_code: str | None = None
