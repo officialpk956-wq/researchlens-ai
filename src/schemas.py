@@ -13,6 +13,16 @@ ScoreType = Literal["cosine", "bm25", "rrf", "rerank"]
 RetrievalPath = Literal["none", "vector", "bm25", "hybrid", "hybrid_rerank"]
 ResponseStatus = Literal["answered", "insufficient_evidence", "clarification_needed", "error"]
 LookupOperation = Literal["list", "count", "details"]
+DocumentReadinessStatus = Literal["indexed", "awaiting_embeddings"]
+IngestionOperationStatus = Literal[
+    "indexed",
+    "awaiting_embeddings",
+    "skipped_duplicate",
+    "reindexed",
+    "empty",
+    "failed",
+]
+IngestionReadiness = Literal["indexed", "awaiting_embeddings", "not_indexed"]
 
 
 class QueryRoute(StrEnum):
@@ -101,11 +111,19 @@ class DocumentMetadata(BaseModel):
     page_count: int | None = Field(default=None, ge=1)
     chunk_count: int = Field(default=0, ge=0)
     sha256: str = Field(pattern=r"^[a-fA-F0-9]{64}$")
+    ingestion_fingerprint: str = ""
+    ingestion_status: DocumentReadinessStatus = "awaiting_embeddings"
     ingested_at: datetime | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
 
 
 class DocumentChunk(BaseModel):
-    """A single indexed text chunk derived from a source document."""
+    """A single indexed text chunk derived from a source document.
+
+    Note: ``source_start`` and ``source_end`` are normalized-source character offsets
+    pointing into the conservatively normalized text of the document (or PDF page).
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -118,15 +136,71 @@ class DocumentChunk(BaseModel):
     page_end: int | None = Field(default=None, ge=1)
     section: str = ""
     token_count: int | None = Field(default=None, ge=1)
+    source_start: int | None = Field(default=None, ge=0)
+    source_end: int | None = Field(default=None, ge=0)
+    content_hash: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
+    indexing_fingerprint: str | None = None
 
     @model_validator(mode="after")
-    def _validate_page_range(self) -> DocumentChunk:
+    def _validate_page_and_source_ranges(self) -> DocumentChunk:
         if (self.page_start is None) != (self.page_end is None):
             raise ValueError("page_start and page_end must both be set or both be None")
         if self.page_start is not None and self.page_end is not None:
             if self.page_end < self.page_start:
                 raise ValueError("page_end must be greater than or equal to page_start")
+        if (self.source_start is None) != (self.source_end is None):
+            raise ValueError("source_start and source_end must both be set or both be None")
+        if self.source_start is not None and self.source_end is not None:
+            if self.source_end < self.source_start:
+                raise ValueError("source_end must be greater than or equal to source_start")
         return self
+
+
+class IngestionResult(BaseModel):
+    """Structured outcome returned by a single-document ingestion operation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str | None = None
+    filename: str = Field(min_length=1)
+    status: IngestionOperationStatus
+    readiness: IngestionReadiness = "not_indexed"
+    page_count: int | None = Field(default=None, ge=0)
+    chunks_created: int = Field(default=0, ge=0)
+    chunks_reused: int = Field(default=0, ge=0)
+    embeddings_created: int = Field(default=0, ge=0)
+    embeddings_pending: int = Field(default=0, ge=0)
+    duplicate_detected: bool = False
+    reindex_reason: str | None = None
+    warnings: list[str] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_status_invariants(self) -> IngestionResult:
+        if self.status in ("empty", "failed"):
+            if self.readiness != "not_indexed":
+                raise ValueError(f"status={self.status!r} must have readiness='not_indexed'")
+            if self.chunks_created != 0:
+                raise ValueError(f"status={self.status!r} cannot report chunks_created > 0")
+        return self
+
+    def summary(self) -> str:
+        """Return a concise single-line summary suitable for CLI display."""
+        parts = [
+            f"{self.filename}: status={self.status}",
+            f"readiness={self.readiness}",
+            f"chunks_created={self.chunks_created}",
+            f"chunks_reused={self.chunks_reused}",
+            f"embeddings_created={self.embeddings_created}",
+            f"embeddings_pending={self.embeddings_pending}",
+        ]
+        if self.reindex_reason:
+            parts.append(f"reason={self.reindex_reason}")
+        if self.warnings:
+            parts.append(f"warnings={len(self.warnings)}")
+        if self.errors:
+            parts.append(f"errors={len(self.errors)}")
+        return " | ".join(parts)
 
 
 class RetrievedChunk(BaseModel):

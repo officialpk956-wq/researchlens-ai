@@ -38,7 +38,8 @@ def verify(case, response, db):
     }
     for c in chunks:
         row = db.execute(
-            "SELECT body,filename FROM chunks JOIN documents ON doc=documents.id WHERE chunks.id=?",
+            "SELECT c.text, d.filename FROM chunks c "
+            "JOIN documents d ON c.document_id = d.document_id WHERE c.chunk_id = ?",
             [c["id"]],
         ).fetchone()
         checks["chunk-" + c["id"]] = bool(
