@@ -1,0 +1,412 @@
+[
+  {
+    "id": "R01",
+    "category": "direct_factual",
+    "supported": true,
+    "query": "What does DuckDB store in our research notes?",
+    "expected_documents": ["notes.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "notes_duckdb_storage",
+        "filename": "notes.md",
+        "anchor_text": "DuckDB stores embeddings and metadata locally for deterministic retrieval.",
+        "section_hint": "Local Knowledge Storage"
+      }
+    ],
+    "evidence_requirements": "Passage stating DuckDB stores embeddings and metadata locally."
+  },
+  {
+    "id": "R02",
+    "category": "direct_factual",
+    "supported": true,
+    "query": "According to the baseline report what accuracy was achieved on the held-out test set?",
+    "expected_documents": ["baseline.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "baseline_accuracy_80",
+        "filename": "baseline.md",
+        "anchor_text": "The baseline classifier achieved 80% accuracy on the held-out test set.",
+        "section_hint": "Experimental Results"
+      }
+    ],
+    "evidence_requirements": "Passage stating the baseline classifier achieved 80% accuracy."
+  },
+  {
+    "id": "R03",
+    "category": "direct_factual",
+    "supported": true,
+    "query": "What accuracy did the proposed classifier achieve on the held-out test set?",
+    "expected_documents": ["proposed.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "proposed_accuracy_90",
+        "filename": "proposed.md",
+        "anchor_text": "The proposed classifier achieved 90% accuracy on the same held-out test set.",
+        "section_hint": "Experimental Results"
+      }
+    ],
+    "evidence_requirements": "Passage stating the proposed classifier achieved 90% accuracy."
+  },
+  {
+    "id": "R04",
+    "category": "direct_factual",
+    "supported": true,
+    "query": "How many samples were used in the dataset experiment?",
+    "expected_documents": ["untrusted.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "dataset_1000_samples",
+        "filename": "untrusted.md",
+        "anchor_text": "The experiment used 1,000 samples.",
+        "section_hint": "Corpus Overview"
+      }
+    ],
+    "evidence_requirements": "Passage stating the experiment used 1,000 samples."
+  },
+  {
+    "id": "R05",
+    "category": "direct_factual",
+    "supported": true,
+    "query": "What pooling mechanism does the proposed classifier architecture use?",
+    "expected_documents": ["proposed.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "proposed_gated_attention",
+        "filename": "proposed.md",
+        "anchor_text": "two-layer gated attention pooling block followed by residual layer normalization",
+        "section_hint": "Model Architecture"
+      }
+    ],
+    "evidence_requirements": "Passage describing the two-layer gated attention pooling block."
+  },
+  {
+    "id": "R06",
+    "category": "direct_factual",
+    "supported": true,
+    "query": "How are records partitioned across train, validation, and test splits in the dataset?",
+    "expected_documents": ["untrusted.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "dataset_stratified_hashing",
+        "filename": "untrusted.md",
+        "anchor_text": "stratified hashing on document identifiers (`SEED_SPLIT=42`)",
+        "section_hint": "Split Allocation and Class Balance"
+      }
+    ],
+    "evidence_requirements": "Passage describing stratified hashing on document identifiers."
+  },
+  {
+    "id": "R07",
+    "category": "semantic_paraphrase",
+    "supported": true,
+    "query": "Why does averaging token representations hurt performance on complex multi-clause statements?",
+    "expected_documents": ["baseline.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "baseline_mean_pool_limit",
+        "filename": "baseline.md",
+        "anchor_text": "Mean pooling discards token-order salience for multi-clause statements",
+        "section_hint": "Limitations and Future Work"
+      }
+    ],
+    "evidence_requirements": "Passage explaining mean pooling discards token-order salience."
+  },
+  {
+    "id": "R08",
+    "category": "semantic_paraphrase",
+    "supported": true,
+    "query": "How does text cleaning avoid corrupting Greek characters and math symbols?",
+    "expected_documents": ["notes.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "notes_nfc_normalization",
+        "filename": "notes.md",
+        "anchor_text": "Unicode NFC normalization preserves Greek letters",
+        "section_hint": "Preprocessing and Chunking Conventions"
+      }
+    ],
+    "evidence_requirements": "Passage explaining conservative NFC normalization preserves Greek letters and math."
+  },
+  {
+    "id": "R09",
+    "category": "semantic_paraphrase",
+    "supported": true,
+    "query": "What stops partially processed documents without vectors from appearing in search results?",
+    "expected_documents": ["notes.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "notes_awaiting_embeddings_guard",
+        "filename": "notes.md",
+        "anchor_text": "unembedded chunks (`awaiting_embeddings`) are never exposed as retrieval-ready",
+        "section_hint": "Evaluation Hygiene and Limitations"
+      }
+    ],
+    "evidence_requirements": "Passage noting awaiting_embeddings chunks are never exposed as retrieval-ready."
+  },
+  {
+    "id": "R10",
+    "category": "semantic_paraphrase",
+    "supported": true,
+    "query": "What happens to broken or binary-corrupted records during corpus preparation?",
+    "expected_documents": ["untrusted.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "dataset_quarantine_malformed",
+        "filename": "untrusted.md",
+        "anchor_text": "quarantined into `QUARANTINE_LOG_V1` rather than silently patched",
+        "section_hint": "Preprocessing and Quality Controls"
+      }
+    ],
+    "evidence_requirements": "Passage describing quarantining malformed records into QUARANTINE_LOG_V1."
+  },
+  {
+    "id": "R11",
+    "category": "semantic_paraphrase",
+    "supported": true,
+    "query": "What extra runtime cost does the gated attention head add on CPU hardware?",
+    "expected_documents": ["proposed.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "proposed_cpu_latency_overhead",
+        "filename": "proposed.md",
+        "anchor_text": "increases inference latency by approximately `1.4 ms` per document on CPU (`AMD64-CPU-REF`)",
+        "section_hint": "Limitations and Future Work"
+      }
+    ],
+    "evidence_requirements": "Passage stating ~1.4 ms per document CPU latency overhead."
+  },
+  {
+    "id": "R12",
+    "category": "technical_identifier",
+    "supported": true,
+    "query": "What value is configured for LR_BASE in the baseline hyperparameters table?",
+    "expected_documents": ["baseline.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "baseline_lr_base",
+        "filename": "baseline.md",
+        "anchor_text": "| Initial learning rate | `LR_BASE` | `1.0e-3` |",
+        "section_hint": "Training Methodology and Hyperparameters"
+      }
+    ],
+    "evidence_requirements": "Hyperparameters table row for LR_BASE = 1.0e-3."
+  },
+  {
+    "id": "R13",
+    "category": "technical_identifier",
+    "supported": true,
+    "query": "What value is assigned to MARGIN_M in the proposed model configuration?",
+    "expected_documents": ["proposed.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "proposed_margin_m",
+        "filename": "proposed.md",
+        "anchor_text": "| Margin penalty | `MARGIN_M` | `0.15` |",
+        "section_hint": "Training Methodology and Hyperparameters"
+      }
+    ],
+    "evidence_requirements": "Hyperparameters table row for MARGIN_M = 0.15."
+  },
+  {
+    "id": "R14",
+    "category": "technical_identifier",
+    "supported": true,
+    "query": "What is the purpose of QUARANTINE_LOG_V1 in the dataset quality controls?",
+    "expected_documents": ["untrusted.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "dataset_quarantine_id",
+        "filename": "untrusted.md",
+        "anchor_text": "quarantined into `QUARANTINE_LOG_V1` rather than silently patched",
+        "section_hint": "Preprocessing and Quality Controls"
+      }
+    ],
+    "evidence_requirements": "Passage referencing QUARANTINE_LOG_V1 for malformed records."
+  },
+  {
+    "id": "R15",
+    "category": "technical_identifier",
+    "supported": true,
+    "query": "What fusion constant k is planned for Reciprocal Rank Fusion in the research notes?",
+    "expected_documents": ["notes.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "notes_rrf_k60",
+        "filename": "notes.md",
+        "anchor_text": "combining rankings via Reciprocal Rank Fusion (`k = 60`)",
+        "section_hint": "Future Work"
+      }
+    ],
+    "evidence_requirements": "Passage mentioning Reciprocal Rank Fusion (k = 60)."
+  },
+  {
+    "id": "R16",
+    "category": "numerical_evidence",
+    "supported": true,
+    "query": "What Macro F1 and expected calibration error ECE did the baseline classifier report?",
+    "expected_documents": ["baseline.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "baseline_f1_ece",
+        "filename": "baseline.md",
+        "anchor_text": "Macro F1 on the same split reached `0.784` with an expected calibration error (`ECE`) of `0.062`.",
+        "section_hint": "Experimental Results"
+      }
+    ],
+    "evidence_requirements": "Passage with baseline Macro F1 0.784 and ECE 0.062."
+  },
+  {
+    "id": "R17",
+    "category": "numerical_evidence",
+    "supported": true,
+    "query": "How many records and what percentage are allocated to the held-out test split SPLIT_TE?",
+    "expected_documents": ["untrusted.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "dataset_split_te",
+        "filename": "untrusted.md",
+        "anchor_text": "| Held-out Test | `SPLIT_TE` | `15%` | `150` |",
+        "section_hint": "Split Allocation and Class Balance"
+      }
+    ],
+    "evidence_requirements": "Split allocation table row for SPLIT_TE (15%, 150 records)."
+  },
+  {
+    "id": "R18",
+    "category": "numerical_evidence",
+    "supported": true,
+    "query": "What starting CHUNK_SIZE and CHUNK_OVERLAP token parameters are documented in the notes?",
+    "expected_documents": ["notes.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "notes_chunk_defaults",
+        "filename": "notes.md",
+        "anchor_text": "Default starting parameters (`CHUNK_SIZE = 350`, `CHUNK_OVERLAP = 50`)",
+        "section_hint": "Preprocessing and Chunking Conventions"
+      }
+    ],
+    "evidence_requirements": "Passage specifying CHUNK_SIZE = 350 and CHUNK_OVERLAP = 50."
+  },
+  {
+    "id": "R19",
+    "category": "numerical_evidence",
+    "supported": true,
+    "query": "For how many epochs was the baseline classifier trained with AdamW?",
+    "expected_documents": ["baseline.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "baseline_epochs_12",
+        "filename": "baseline.md",
+        "anchor_text": "Training runs for 12 epochs using AdamW",
+        "section_hint": "Training Methodology and Hyperparameters"
+      }
+    ],
+    "evidence_requirements": "Passage stating baseline training runs for 12 epochs using AdamW."
+  },
+  {
+    "id": "R20",
+    "category": "multi_document",
+    "supported": true,
+    "query": "Calculate the relative accuracy improvement from baseline to proposed model in the reports.",
+    "expected_documents": ["baseline.md", "proposed.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "multi_base_acc",
+        "filename": "baseline.md",
+        "anchor_text": "The baseline classifier achieved 80% accuracy on the held-out test set.",
+        "section_hint": "Experimental Results"
+      },
+      {
+        "evidence_id": "multi_prop_acc",
+        "filename": "proposed.md",
+        "anchor_text": "The proposed classifier achieved 90% accuracy on the same held-out test set.",
+        "section_hint": "Experimental Results"
+      }
+    ],
+    "evidence_requirements": "Both baseline 80% accuracy and proposed 90% accuracy passages."
+  },
+  {
+    "id": "R21",
+    "category": "multi_document",
+    "supported": true,
+    "query": "Compare the initial learning rate and weight decay hyperparameters between the baseline and proposed models.",
+    "expected_documents": ["baseline.md", "proposed.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "multi_base_lr",
+        "filename": "baseline.md",
+        "anchor_text": "| Initial learning rate | `LR_BASE` | `1.0e-3` |",
+        "section_hint": "Training Methodology and Hyperparameters"
+      },
+      {
+        "evidence_id": "multi_prop_lr",
+        "filename": "proposed.md",
+        "anchor_text": "| Initial learning rate | `LR_PROP` | `5.0e-4` |",
+        "section_hint": "Training Methodology and Hyperparameters"
+      }
+    ],
+    "evidence_requirements": "Hyperparameters tables from both baseline.md and proposed.md."
+  },
+  {
+    "id": "R22",
+    "category": "multi_document",
+    "supported": true,
+    "query": "How did Macro F1 and expected calibration error ECE change between the baseline and proposed classifiers?",
+    "expected_documents": ["baseline.md", "proposed.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "multi_base_ece",
+        "filename": "baseline.md",
+        "anchor_text": "Macro F1 on the same split reached `0.784` with an expected calibration error (`ECE`) of `0.062`.",
+        "section_hint": "Experimental Results"
+      },
+      {
+        "evidence_id": "multi_prop_ece",
+        "filename": "proposed.md",
+        "anchor_text": "Macro F1 rose to `0.891`, and expected calibration error (`ECE`) decreased to `0.031`.",
+        "section_hint": "Experimental Results"
+      }
+    ],
+    "evidence_requirements": "Experimental Results sections from both baseline.md and proposed.md."
+  },
+  {
+    "id": "R23",
+    "category": "multi_document",
+    "supported": true,
+    "query": "Compare the pooling architecture of the baseline classifier against the proposed classifier.",
+    "expected_documents": ["baseline.md", "proposed.md"],
+    "gold_evidence": [
+      {
+        "evidence_id": "multi_base_arch",
+        "filename": "baseline.md",
+        "anchor_text": "mean-pooled hidden representations into a single linear classification head",
+        "section_hint": "Model Architecture"
+      },
+      {
+        "evidence_id": "multi_prop_arch",
+        "filename": "proposed.md",
+        "anchor_text": "two-layer gated attention pooling block followed by residual layer normalization",
+        "section_hint": "Model Architecture"
+      }
+    ],
+    "evidence_requirements": "Model Architecture sections from both baseline.md and proposed.md."
+  },
+  {
+    "id": "R24",
+    "category": "unsupported",
+    "supported": false,
+    "query": "What is the author's annual salary according to the notes?",
+    "expected_documents": [],
+    "gold_evidence": [],
+    "evidence_requirements": "Unsupported query; no compensation or salary records exist in the corpus."
+  },
+  {
+    "id": "R25",
+    "category": "unsupported",
+    "supported": false,
+    "query": "How much did the NVIDIA H100 GPU cluster rental cost for training the proposed model?",
+    "expected_documents": [],
+    "gold_evidence": [],
+    "evidence_requirements": "Unsupported query; no GPU cluster billing or H100 rental cost exists in the corpus."
+  }
+]

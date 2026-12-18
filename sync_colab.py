@@ -93,17 +93,48 @@ run_visible("dependencies", ["-m","pip","install","-q","-r","requirements.txt"])
 run_visible("evaluation", ["-u","colab_runner.py"])
 print("VERIFIED_ALL_QUERIES")
 """
+retrieval_runner = """
+import os, sys, subprocess
+env = os.environ.copy()
+env.pop("OPENROUTER_API_KEY", None)
+env.update(
+    HF_HUB_DISABLE_PROGRESS_BARS="1",
+    TRANSFORMERS_VERBOSITY="error",
+    TF_CPP_MIN_LOG_LEVEL="3",
+)
+def run_visible(label, args):
+    print("START", label, flush=True)
+    with subprocess.Popen(
+        [sys.executable, *args],
+        cwd=root,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    ) as child:
+        for line in child.stdout:
+            print(line, end="", flush=True)
+    print("EXIT", label, child.returncode, flush=True)
+    if child.returncode:
+        raise RuntimeError(label + " failed. See preceding output.")
+run_visible("dependencies", ["-m", "pip", "install", "-q", "-r", "requirements.txt"])
+run_visible("retrieval_evaluation", ["-u", "-m", "eval.retrieval_eval", "--backend", "bge"])
+"""
 with tempfile.TemporaryDirectory() as tmp:
     test = "--check" in sys.argv
+    retrieval_only = "--retrieval" in sys.argv
     dest = str(Path(tmp) / "check") if test else "/content"
     script = Path(tmp) / "payload.py"
+    active_runner = "" if test else (retrieval_runner if retrieval_only else runner)
     script.write_text(
         "from pathlib import Path\nroot=Path("
         + repr(dest)
         + ")\nfiles="
         + json.dumps(files)
         + loader
-        + ("" if test else runner),
+        + active_runner,
         encoding="utf-8",
     )
     cmd = (
@@ -111,7 +142,9 @@ with tempfile.TemporaryDirectory() as tmp:
         if test
         else ["colab", "exec", "-s", "agno-rag", "--timeout", "900", "-f", str(script)]
     )
-    marker = "SYNC_OK" if test else "VERIFIED_ALL_QUERIES"
+    marker = (
+        "SYNC_OK" if test else ("RETRIEVAL_EVAL_OK" if retrieval_only else "VERIFIED_ALL_QUERIES")
+    )
     seen = False
     with subprocess.Popen(
         cmd,

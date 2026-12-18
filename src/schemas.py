@@ -23,6 +23,16 @@ IngestionOperationStatus = Literal[
     "failed",
 ]
 IngestionReadiness = Literal["indexed", "awaiting_embeddings", "not_indexed"]
+EmbeddingBackend = Literal["bge_sentence_transformers", "offline_hash_fixture"]
+RetrievalStatus = Literal[
+    "ok",
+    "empty_knowledge_base",
+    "empty_scope",
+    "no_compatible_embeddings",
+    "no_candidates",
+    "invalid_query",
+    "error",
+]
 
 
 class QueryRoute(StrEnum):
@@ -211,6 +221,7 @@ class RetrievedChunk(BaseModel):
     chunk_id: str = Field(min_length=1)
     document_id: str = Field(min_length=1)
     filename: str = Field(min_length=1)
+    chunk_index: int | None = Field(default=None, ge=0)
     text: str = Field(min_length=1)
     page_start: int | None = Field(default=None, ge=1)
     page_end: int | None = Field(default=None, ge=1)
@@ -367,4 +378,89 @@ class FinalResponse(BaseModel):
     def _validate_response_consistency(self) -> FinalResponse:
         if not self.rag_used and self.retrieved_chunks:
             raise ValueError("retrieved_chunks must be empty when rag_used is False")
+        return self
+
+
+class EmbeddingModelIdentity(BaseModel):
+    """Validated metadata identifying an embedding model and its encoding configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model_name: str = Field(min_length=1)
+    storage_model_id: str = Field(min_length=1)
+    backend: EmbeddingBackend
+    is_fixture: bool
+    embedding_dimension: int = Field(gt=0)
+    max_seq_length: int = Field(gt=0)
+    max_content_tokens: int = Field(gt=0)
+    normalize_embeddings: bool = True
+    document_encoding_version: str = Field(default="doc-raw-v1", min_length=1)
+    query_prefix: str = ""
+    model_revision: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_backend_isolation(self) -> EmbeddingModelIdentity:
+        if self.is_fixture and self.backend != "offline_hash_fixture":
+            raise ValueError("Fixture identity must use backend='offline_hash_fixture'")
+        if not self.is_fixture and self.backend == "offline_hash_fixture":
+            raise ValueError("offline_hash_fixture must set is_fixture=True")
+        if self.max_content_tokens > self.max_seq_length:
+            raise ValueError("max_content_tokens cannot exceed max_seq_length")
+        return self
+
+
+class RetrievalRequest(BaseModel):
+    """Validated input contract for scoped exact vector retrieval."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(min_length=1)
+    document_ids: list[str] | None = None
+    filenames: list[str] | None = None
+    candidate_top_k: int = Field(default=10, gt=0)
+    final_top_k: int = Field(default=4, gt=0)
+
+    @field_validator("query")
+    @classmethod
+    def _strip_query(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("query must not be empty or whitespace-only")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_top_k(self) -> RetrievalRequest:
+        if self.final_top_k > self.candidate_top_k:
+            raise ValueError(
+                f"final_top_k ({self.final_top_k}) cannot exceed "
+                f"candidate_top_k ({self.candidate_top_k})"
+            )
+        return self
+
+
+class RetrievalResult(BaseModel):
+    """Structured output returned by exact semantic vector retrieval."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    query: str
+    status: RetrievalStatus
+    retrieval_mode: Literal["vector"] = "vector"
+    embedding_model: str = Field(min_length=1)
+    is_fixture_backend: bool = False
+    resolved_document_ids: list[str] | None = None
+    candidates: list[RetrievedChunk] = Field(default_factory=list)
+    selected_chunks: list[RetrievedChunk] = Field(default_factory=list)
+    candidate_count: int = Field(default=0, ge=0)
+    selected_count: int = Field(default=0, ge=0)
+    retrieval_latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    embedding_latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    warnings: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_counts(self) -> RetrievalResult:
+        if self.candidate_count != len(self.candidates):
+            raise ValueError("candidate_count must match len(candidates)")
+        if self.selected_count != len(self.selected_chunks):
+            raise ValueError("selected_count must match len(selected_chunks)")
         return self

@@ -13,7 +13,8 @@ from pathlib import Path
 import duckdb
 
 from src.config import Settings, get_settings
-from src.schemas import DocumentChunk, DocumentMetadata
+from src.rag.embeddings import EmbeddingService, validate_embedding_vector
+from src.schemas import DocumentChunk, DocumentMetadata, RetrievedChunk
 
 OFFLINE_EMBEDDING_MODEL = "offline-hash-v1"
 
@@ -811,6 +812,231 @@ class Store:
             "indexed_missing_embeddings": indexed_missing_embeddings,
             "chunk_count_mismatches": chunk_count_mismatches,
         }
+
+    def resolve_document_ids(
+        self,
+        *,
+        document_ids: list[str] | None = None,
+        filenames: list[str] | None = None,
+    ) -> tuple[list[str] | None, list[str]]:
+        """Resolve optional document_id / filename filters without silently broadening scope.
+
+        Returns ``(resolved_ids, warnings)`` where ``None`` means unrestricted (all documents)
+        and ``[]`` means an explicit or unresolved empty scope.
+        """
+        if document_ids is None and filenames is None:
+            return None, []
+
+        warnings: list[str] = []
+        known_docs = self.list_documents()
+        id_set = {d.document_id for d in known_docs}
+        name_to_id = {d.filename: d.document_id for d in known_docs}
+
+        resolved: list[str] = []
+        seen: set[str] = set()
+
+        if document_ids is not None:
+            for doc_id in document_ids:
+                cleaned = doc_id.strip()
+                if not cleaned:
+                    warnings.append("Ignored blank document_id in retrieval scope.")
+                    continue
+                if cleaned not in id_set:
+                    warnings.append(f"Unknown document_id in retrieval scope: '{cleaned}'.")
+                    continue
+                if cleaned not in seen:
+                    seen.add(cleaned)
+                    resolved.append(cleaned)
+
+        if filenames is not None:
+            for fname in filenames:
+                cleaned = fname.strip()
+                if not cleaned:
+                    warnings.append("Ignored blank filename in retrieval scope.")
+                    continue
+                matched_id = name_to_id.get(cleaned)
+                if matched_id is None:
+                    warnings.append(f"Unknown filename in retrieval scope: '{cleaned}'.")
+                    continue
+                if matched_id not in seen:
+                    seen.add(matched_id)
+                    resolved.append(matched_id)
+
+        return resolved, warnings
+
+    def count_ready_chunks(
+        self,
+        *,
+        embedding_model: str,
+        embedding_dimension: int,
+        document_ids: list[str] | None = None,
+    ) -> int:
+        """Count active chunks ready for exact search under the given model and scope."""
+        if document_ids is not None and len(document_ids) == 0:
+            return 0
+        params: list[object] = [embedding_model, embedding_dimension]
+        scope_sql = ""
+        if document_ids is not None:
+            placeholders = ", ".join(["?"] * len(document_ids))
+            scope_sql = f" AND d.document_id IN ({placeholders})"
+            params.extend(document_ids)
+        row = self.db.execute(
+            f"""
+            SELECT COUNT(*)
+            FROM chunks c
+            JOIN documents d ON d.document_id = c.document_id
+            JOIN embeddings e ON e.chunk_id = c.chunk_id
+            WHERE d.ingestion_status = 'indexed'
+              AND e.embedding_model = ?
+              AND e.embedding_dimension = ?
+              {scope_sql}
+            """,
+            params,
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def embed_pending_documents(
+        self,
+        embedding_service: EmbeddingService,
+        *,
+        document_ids: list[str] | None = None,
+        batch_size: int | None = None,
+        _before_commit_hook: Callable[[], None] | None = None,
+    ) -> dict[str, int]:
+        """Generate and transactionally persist embeddings for pending or incompatible documents.
+
+        Reuses complete compatible embeddings without recomputing. Validates all generated
+        vectors before mutating DuckDB so failures preserve any prior valid index.
+        """
+        identity = embedding_service.get_model_identity()
+        if identity.embedding_dimension != self.embedding_dimension:
+            raise ValueError(
+                f"Embedding service dimension ({identity.embedding_dimension}) does not match "
+                f"DuckDB store schema dimension ({self.embedding_dimension})"
+            )
+
+        docs = self.list_documents()
+        if document_ids is not None:
+            allowed = set(document_ids)
+            docs = [d for d in docs if d.document_id in allowed]
+
+        summary = {
+            "documents_embedded": 0,
+            "documents_reused": 0,
+            "chunks_embedded": 0,
+            "chunks_reused": 0,
+        }
+
+        for doc in docs:
+            compat = self.count_compatible_embeddings(
+                doc.document_id,
+                embedding_model=identity.storage_model_id,
+                embedding_dimension=identity.embedding_dimension,
+            )
+            total_emb = self.count_all_embeddings(doc.document_id)
+            if (
+                compat == doc.chunk_count
+                and total_emb == compat
+                and doc.ingestion_status == "indexed"
+            ):
+                summary["documents_reused"] += 1
+                summary["chunks_reused"] += doc.chunk_count
+                continue
+
+            chunks = self.get_chunks(doc.document_id)
+            if not chunks:
+                continue
+
+            vectors = embedding_service.encode_documents(
+                [c.text for c in chunks],
+                batch_size=batch_size,
+            )
+            created = self.replace_document_embeddings(
+                doc.document_id,
+                vectors,
+                embedding_model=identity.storage_model_id,
+                embedding_dimension=identity.embedding_dimension,
+                invalidate_others=True,
+                _before_commit_hook=_before_commit_hook,
+            )
+            summary["documents_embedded"] += 1
+            summary["chunks_embedded"] += created
+
+        return summary
+
+    def vector_search(
+        self,
+        query_vector: list[float],
+        *,
+        embedding_model: str,
+        embedding_dimension: int,
+        candidate_top_k: int = 10,
+        document_ids: list[str] | None = None,
+    ) -> list[RetrievedChunk]:
+        """Exact DuckDB cosine similarity search with pre-ranking scope & model filtering."""
+        if candidate_top_k <= 0:
+            raise ValueError(f"candidate_top_k must be positive, got {candidate_top_k}")
+        if embedding_dimension != self.embedding_dimension:
+            raise ValueError(
+                f"Requested embedding_dimension ({embedding_dimension}) does not match "
+                f"store schema dimension ({self.embedding_dimension})"
+            )
+        if document_ids is not None and len(document_ids) == 0:
+            return []
+
+        validated_q = validate_embedding_vector(
+            query_vector,
+            self.embedding_dimension,
+            require_unit_norm=False,
+        )
+
+        params: list[object] = [
+            _vector_param(validated_q),
+            embedding_model,
+            embedding_dimension,
+        ]
+        scope_sql = ""
+        if document_ids is not None:
+            placeholders = ", ".join(["?"] * len(document_ids))
+            scope_sql = f" AND d.document_id IN ({placeholders})"
+            params.extend(document_ids)
+        params.append(candidate_top_k)
+
+        rows = self.db.execute(
+            f"""
+            SELECT c.chunk_id, c.document_id, d.filename, c.chunk_index, c.text,
+                   c.page_start, c.page_end, c.section,
+                   array_cosine_similarity(
+                       e.embedding, ?::FLOAT[{self.embedding_dimension}]
+                   ) AS score
+            FROM chunks c
+            JOIN documents d ON d.document_id = c.document_id
+            JOIN embeddings e ON e.chunk_id = c.chunk_id
+            WHERE d.ingestion_status = 'indexed'
+              AND e.embedding_model = ?
+              AND e.embedding_dimension = ?
+              {scope_sql}
+            ORDER BY score DESC, c.chunk_id ASC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+
+        return [
+            RetrievedChunk(
+                chunk_id=str(r[0]),
+                document_id=str(r[1]),
+                filename=str(r[2]),
+                chunk_index=int(r[3]),
+                text=str(r[4]),
+                page_start=None if r[5] is None else int(r[5]),
+                page_end=None if r[6] is None else int(r[6]),
+                section=str(r[7]),
+                score=float(r[8]),
+                score_type="cosine",
+            )
+            for r in rows
+        ]
 
     def encode(self, texts: list[str], query: bool = False) -> list[list[float]]:
         """Encode text strings using either the loaded embedding model or offline hash fixture."""
