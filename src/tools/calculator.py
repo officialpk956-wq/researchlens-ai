@@ -1,6 +1,7 @@
 import ast
 import math
 import operator
+
 from pydantic import BaseModel, Field
 
 
@@ -12,8 +13,13 @@ class Result(BaseModel):
     value: float = Field(allow_inf_nan=False)
 
 
-OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
-       ast.Div: operator.truediv, ast.Pow: operator.pow}
+OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.Pow: operator.pow,
+}
 
 
 def calculate(request: Calculation) -> Result:
@@ -32,4 +38,5 @@ def calculate(request: Calculation) -> Result:
         if isinstance(x, complex) or not math.isfinite(x) or abs(x) > 1e15:
             raise ValueError("Out of range")
         return x
+
     return Result(value=visit(ast.parse(request.expression.strip(), mode="eval").body))

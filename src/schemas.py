@@ -1,0 +1,296 @@
+"""Shared Pydantic v2 data contracts for ResearchLens."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from enum import StrEnum
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+ToolName = Literal["search_documents", "calculator", "doc_lookup"]
+ScoreType = Literal["cosine", "bm25", "rrf", "rerank"]
+RetrievalPath = Literal["none", "vector", "bm25", "hybrid", "hybrid_rerank"]
+ResponseStatus = Literal["answered", "insufficient_evidence", "clarification_needed", "error"]
+LookupOperation = Literal["list", "count", "details"]
+
+
+class QueryRoute(StrEnum):
+    """Supported intent routes in the Agno Router workflow."""
+
+    GENERAL = "general"
+    DOCUMENT = "document"
+    CALCULATION = "calculation"
+    DOCUMENT_LOOKUP = "document_lookup"
+    HYBRID = "hybrid"
+    CLARIFICATION = "clarification"
+
+
+class RoutingDecision(BaseModel):
+    """Structured routing output produced by the Coordinator or deterministic fast paths."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    route: QueryRoute
+    requires_retrieval: bool
+    required_tools: list[ToolName] = Field(default_factory=list)
+    document_scope: list[str] = Field(default_factory=list)
+    routing_reason: str = Field(min_length=1, max_length=500)
+
+    @field_validator("required_tools")
+    @classmethod
+    def _validate_unique_tools(cls, tools: list[ToolName]) -> list[ToolName]:
+        if len(tools) != len(set(tools)):
+            raise ValueError("required_tools must not contain duplicates")
+        return tools
+
+    @field_validator("document_scope")
+    @classmethod
+    def _validate_document_scope(cls, scope: list[str]) -> list[str]:
+        cleaned = [item.strip() for item in scope if item.strip()]
+        if len(cleaned) != len(scope):
+            raise ValueError("document_scope entries must be non-empty strings")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_route_invariants(self) -> RoutingDecision:
+        tools = set(self.required_tools)
+
+        if self.route in (QueryRoute.DOCUMENT, QueryRoute.HYBRID):
+            if not self.requires_retrieval:
+                raise ValueError(f"route={self.route.value!r} requires requires_retrieval=True")
+            if "search_documents" not in tools:
+                raise ValueError(
+                    f"route={self.route.value!r} requires 'search_documents' in required_tools"
+                )
+        else:
+            if self.requires_retrieval:
+                raise ValueError(f"route={self.route.value!r} must have requires_retrieval=False")
+            if "search_documents" in tools:
+                raise ValueError(
+                    f"route={self.route.value!r} cannot include 'search_documents' "
+                    "in required_tools"
+                )
+
+        if self.route == QueryRoute.DOCUMENT and "calculator" in tools:
+            raise ValueError("route='document' cannot include 'calculator'; use 'hybrid' instead")
+
+        if self.route == QueryRoute.CALCULATION and "calculator" not in tools:
+            raise ValueError("route='calculation' requires 'calculator' in required_tools")
+
+        if self.route == QueryRoute.DOCUMENT_LOOKUP and "doc_lookup" not in tools:
+            raise ValueError("route='document_lookup' requires 'doc_lookup' in required_tools")
+
+        if self.route == QueryRoute.HYBRID and "calculator" not in tools:
+            raise ValueError("route='hybrid' requires 'calculator' in required_tools")
+
+        if self.route == QueryRoute.CLARIFICATION and tools:
+            raise ValueError("route='clarification' must not require any tools")
+
+        return self
+
+
+class DocumentMetadata(BaseModel):
+    """Metadata describing an indexed knowledge-base document."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    document_id: str = Field(min_length=1)
+    filename: str = Field(min_length=1)
+    file_type: Literal["pdf", "md", "txt"]
+    page_count: int | None = Field(default=None, ge=1)
+    chunk_count: int = Field(default=0, ge=0)
+    sha256: str = Field(pattern=r"^[a-fA-F0-9]{64}$")
+    ingested_at: datetime | None = None
+
+
+class DocumentChunk(BaseModel):
+    """A single indexed text chunk derived from a source document."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    chunk_id: str = Field(min_length=1)
+    document_id: str = Field(min_length=1)
+    filename: str = Field(min_length=1)
+    chunk_index: int = Field(ge=0)
+    text: str = Field(min_length=1)
+    page_start: int | None = Field(default=None, ge=1)
+    page_end: int | None = Field(default=None, ge=1)
+    section: str = ""
+    token_count: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_page_range(self) -> DocumentChunk:
+        if (self.page_start is None) != (self.page_end is None):
+            raise ValueError("page_start and page_end must both be set or both be None")
+        if self.page_start is not None and self.page_end is not None:
+            if self.page_end < self.page_start:
+                raise ValueError("page_end must be greater than or equal to page_start")
+        return self
+
+
+class RetrievedChunk(BaseModel):
+    """A chunk returned by DuckDB retrieval along with provenance and relevance score."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    chunk_id: str = Field(min_length=1)
+    document_id: str = Field(min_length=1)
+    filename: str = Field(min_length=1)
+    text: str = Field(min_length=1)
+    page_start: int | None = Field(default=None, ge=1)
+    page_end: int | None = Field(default=None, ge=1)
+    section: str = ""
+    score: float = Field(allow_inf_nan=False)
+    score_type: ScoreType
+    quote: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_retrieved_chunk(self) -> RetrievedChunk:
+        if (self.page_start is None) != (self.page_end is None):
+            raise ValueError("page_start and page_end must both be set or both be None")
+        if self.page_start is not None and self.page_end is not None:
+            if self.page_end < self.page_start:
+                raise ValueError("page_end must be greater than or equal to page_start")
+        if self.score_type == "cosine" and not (-1.001 <= self.score <= 1.001):
+            raise ValueError("cosine score must lie within [-1.001, 1.001]")
+        if self.quote is not None and self.quote not in self.text:
+            raise ValueError("quote must be a verbatim substring of text")
+        return self
+
+
+class ExtractedFact(BaseModel):
+    """A structured quantitative or factual claim grounded in a specific retrieved chunk."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    value: float | int | str
+    unit: str = ""
+    source_chunk: str = Field(min_length=1)
+
+
+class ResearchResult(BaseModel):
+    """Structured evidence handoff produced by the Research Agent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(min_length=1)
+    sufficient_evidence: bool
+    answer: str = Field(min_length=1)
+    retrieved_chunks: list[RetrievedChunk] = Field(default_factory=list)
+    extracted_facts: list[ExtractedFact] = Field(default_factory=list)
+    citations: list[str] = Field(default_factory=list)
+    abstention_reason: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_evidence_grounding(self) -> ResearchResult:
+        chunk_ids = {chunk.chunk_id for chunk in self.retrieved_chunks}
+        for fact in self.extracted_facts:
+            if fact.source_chunk not in chunk_ids:
+                raise ValueError(
+                    f"ExtractedFact source_chunk={fact.source_chunk!r} is not in retrieved_chunks"
+                )
+        for citation in self.citations:
+            if citation not in chunk_ids:
+                raise ValueError(f"Citation {citation!r} is not in retrieved_chunks")
+        if self.sufficient_evidence and not self.retrieved_chunks:
+            raise ValueError("sufficient_evidence=True requires at least one retrieved_chunk")
+        if not self.sufficient_evidence and not self.abstention_reason:
+            raise ValueError("sufficient_evidence=False requires a non-empty abstention_reason")
+        return self
+
+
+class GeneralResult(BaseModel):
+    """Structured output produced by the General Agent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    answer: str = Field(min_length=1)
+    tools_used: list[ToolName] = Field(default_factory=list)
+    used_supplied_evidence: bool = False
+    calculation_expression: str | None = None
+    calculation_result: float | None = Field(default=None, allow_inf_nan=False)
+
+
+class CalculatorInput(BaseModel):
+    """Validated input for the deterministic AST arithmetic calculator tool."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expression: str = Field(min_length=1, max_length=200)
+
+    @field_validator("expression")
+    @classmethod
+    def _strip_expression(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("expression must not be blank")
+        return stripped
+
+
+class CalculatorOutput(BaseModel):
+    """Structured result returned by the deterministic AST arithmetic calculator tool."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    expression: str = Field(min_length=1)
+    value: float = Field(allow_inf_nan=False)
+    formatted: str = Field(min_length=1)
+
+
+class DocumentLookupInput(BaseModel):
+    """Validated input for querying indexed document metadata."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    operation: LookupOperation = "list"
+    filename_filter: str | None = None
+
+
+class DocumentLookupOutput(BaseModel):
+    """Structured metadata inventory returned by the document lookup tool."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    operation: LookupOperation
+    count: int = Field(ge=0)
+    filenames: list[str] = Field(default_factory=list)
+    documents: list[DocumentMetadata] = Field(default_factory=list)
+
+
+class ExecutionMetrics(BaseModel):
+    """Operational telemetry collected for each query execution."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_id: str = Field(min_length=1)
+    llm_call_count: int = Field(default=0, ge=0)
+    retrieval_count: int = Field(default=0, ge=0)
+    repair_count: int = Field(default=0, ge=0)
+    latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    model_id: str = ""
+    retrieval_path: RetrievalPath = "none"
+
+
+class FinalResponse(BaseModel):
+    """Top-level evidence-grounded response returned to AgentOS or the Rich CLI."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(min_length=1)
+    route: QueryRoute
+    agent: str = Field(min_length=1)
+    agents_used: list[str] = Field(min_length=1)
+    rag_used: bool
+    retrieved_chunks: list[RetrievedChunk] = Field(default_factory=list)
+    tools_used: list[ToolName] = Field(default_factory=list)
+    answer: str = Field(min_length=1)
+    status: ResponseStatus
+    execution_metrics: ExecutionMetrics
+
+    @model_validator(mode="after")
+    def _validate_response_consistency(self) -> FinalResponse:
+        if not self.rag_used and self.retrieved_chunks:
+            raise ValueError("retrieved_chunks must be empty when rag_used is False")
+        return self

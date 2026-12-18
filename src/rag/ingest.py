@@ -5,6 +5,7 @@ import re
 def pages(path):
     if path.suffix.lower() == ".pdf":
         from pypdf import PdfReader
+
         for n, page in enumerate(PdfReader(path).pages, 1):
             yield n, page.extract_text() or ""
     else:
@@ -20,11 +21,12 @@ def split(store, text):
         if store.model is None:
             offsets = [m.span() for m in re.finditer(r"\S+", block)]
         else:
-            offsets = store.model.tokenizer(block, add_special_tokens=False,
-                                             return_offsets_mapping=True)["offset_mapping"]
+            offsets = store.model.tokenizer(
+                block, add_special_tokens=False, return_offsets_mapping=True
+            )["offset_mapping"]
         for start in range(0, len(offsets), 300):
             end = min(start + 350, len(offsets))
-            yield section, block[offsets[start][0]:offsets[end-1][1]]
+            yield section, block[offsets[start][0] : offsets[end - 1][1]]
             if end == len(offsets):
                 break
 
@@ -37,8 +39,11 @@ def ingest(store, folder):
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         if db.execute("SELECT 1 FROM documents WHERE id=?", [digest]).fetchone():
             continue
-        parts = [(page, section, chunk) for page, text in pages(path)
-                 for section, chunk in split(store, text)]
+        parts = [
+            (page, section, chunk)
+            for page, text in pages(path)
+            for section, chunk in split(store, text)
+        ]
         if not parts:
             print("Empty or scanned:", path.name)
             continue
@@ -46,9 +51,13 @@ def ingest(store, folder):
         db.begin()
         try:
             db.execute("INSERT INTO documents VALUES (?,?)", [digest, path.name])
-            db.executemany("INSERT INTO chunks VALUES (?,?,?,?,?,?)", [
-                (f"{digest}:{i}", digest, *part, vec)
-                for i, (part, vec) in enumerate(zip(parts, vectors, strict=True))])
+            db.executemany(
+                "INSERT INTO chunks VALUES (?,?,?,?,?,?)",
+                [
+                    (f"{digest}:{i}", digest, *part, vec)
+                    for i, (part, vec) in enumerate(zip(parts, vectors, strict=True))
+                ],
+            )
             db.commit()
         except Exception:
             db.rollback()

@@ -1,4 +1,5 @@
 from typing import Literal
+
 from pydantic import BaseModel
 
 
@@ -12,5 +13,6 @@ class Inventory(BaseModel):
 
 
 def lookup(db, request: Lookup) -> Inventory:
-    names = [row[0] for row in db.execute("SELECT filename FROM documents ORDER BY filename").fetchall()]
+    rows = db.execute("SELECT filename FROM documents ORDER BY filename").fetchall()
+    names = [row[0] for row in rows]
     return Inventory(count=len(names), filenames=names if request.operation == "list" else [])
