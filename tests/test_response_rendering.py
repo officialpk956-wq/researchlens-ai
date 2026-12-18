@@ -259,3 +259,57 @@ def test_component_level_hybrid_demonstration_with_real_cached_bge(tmp_path: Pat
         assert payload["status"] == "answered"
     finally:
         store.close()
+
+
+def test_response_assembly_blocks_rejected_evidence_and_failed_calculations() -> None:
+    """Response-level regression test for Defects A & B: rejected facts/calculations never leak."""
+    from src.calculations import execute_grounded_calculation
+
+    # Defect B scenario: ungrounded calculation (citations=[]) fails cleanly
+    failed_calc = execute_grounded_calculation(
+        CalculationPlan(
+            operation="relative_percentage_change",
+            operand_names=["baseline_accuracy", "proposed_accuracy"],
+        ),
+        [
+            ExtractedFact(name="baseline_accuracy", value=72, unit="%", source_chunk="fake_a"),
+            ExtractedFact(name="proposed_accuracy", value=81, unit="%", source_chunk="fake_b"),
+        ],
+        [],
+    )
+    assert failed_calc.status == "invalid_evidence"
+
+    resp = assemble_final_response(
+        query="Calculate relative improvement from 72% to 81% in the reports.",
+        route="hybrid",
+        agent="ResearchAgent -> GeneralAgent",
+        agents_used=["ResearchAgent", "GeneralAgent"],
+        answer_body="Insufficient verified evidence to perform a grounded calculation.",
+        tools_used=["search_documents"],
+        execution_metrics=_metrics(),
+        rag_used=True,
+        citations=failed_calc.citations,
+        calculation=failed_calc,
+        status="insufficient_evidence",
+    )
+    assert resp.status == "insufficient_evidence"
+    assert resp.retrieved_chunks == []
+    assert "Formula:" not in resp.answer
+    assert "12.5" not in resp.answer
+    assert "No supporting passages accepted." in resp.answer
+
+    # Standalone general arithmetic remains usable without RAG
+    arith_resp = assemble_final_response(
+        query="Compute ((81 - 72) / 72) * 100",
+        route="calculation",
+        agent="GeneralAgent",
+        agents_used=["GeneralAgent"],
+        answer_body="12.5",
+        tools_used=["calculator"],
+        execution_metrics=_metrics(),
+        rag_used=False,
+    )
+    assert arith_resp.rag_used is False
+    assert arith_resp.retrieved_chunks == []
+    assert "Evidence:" not in arith_resp.answer
+    assert arith_resp.answer == "12.5"

@@ -1,11 +1,20 @@
 """Deterministic citation validation, numerical provenance verification, and response assembly.
 
 Validation boundaries (explicitly documented):
-- Deterministic validation verifies: (1) citation existence in current retrieval and DuckDB,
-  (2) authorized document scope, (3) verbatim quotation presence, (4) exact numerical & unit
-  support, and (5) clause-level metric qualifier consistency.
+- Deterministic validation verifies:
+  1. Citation existence in the current request's RetrievalResult and live DuckDB chunks table.
+  2. Authorized document scope (allowed_document_ids).
+  3. Verbatim quotation presence in trusted stored chunk text.
+  4. Trusted source context recovery (recovering the surrounding clause/sentence/table row
+     from stored chunk text so short quotes like '95%' cannot strip context).
+  5. Exact numerical boundary and unit support (no substring false positives or silent unit
+     conversions).
+  6. Metric identity (accuracy vs precision vs recall vs f1 vs loss vs latency vs throughput
+     vs sample_count vs learning_rate, etc.) and qualifier/role consistency (train/val/test,
+     baseline/proposed, before/after, min/max, mean/median, absolute/relative).
 - Deterministic validation does NOT claim to establish the full semantic truth of arbitrary
-  free-text paraphrases.
+  free-text paraphrases; complex multi-metric constructions (e.g. 'respectively') are returned
+  as ambiguous rather than guessed.
 """
 
 from __future__ import annotations
@@ -63,12 +72,91 @@ _UNIT_ALIASES: dict[str, str] = {
     "epochs": "epochs",
 }
 
-# Mutually exclusive qualifier pairs used to catch wrong metric-to-number associations
-# (e.g., citing "Training accuracy = 95%" as "test_accuracy = 95%").
-_QUALIFIER_GROUPS: tuple[set[str], ...] = (
-    {"train", "training", "validation", "val", "test", "testing"},
-    {"baseline", "proposed"},
+# Explicit canonical metric identity registry.
+# Distinct metrics are NEVER treated as interchangeable.
+METRIC_IDENTITY_ALIASES: dict[str, tuple[str, ...]] = {
+    "accuracy": ("accuracy", "accuracies", "acc"),
+    "precision": ("precision", "prec"),
+    "recall": ("recall", "sensitivity"),
+    "f1": (
+        "f1-score",
+        "f1 score",
+        "f1_score",
+        "macro f1",
+        "micro f1",
+        "weighted f1",
+        "f1",
+    ),
+    "loss": ("cross-entropy loss", "loss", "mse", "mae", "rmse"),
+    "latency": ("inference time", "response time", "latency", "runtime"),
+    "throughput": ("throughput", "qps", "rps"),
+    "sample_count": (
+        "sample count",
+        "sample_count",
+        "dataset size",
+        "samples",
+        "sample",
+        "records",
+    ),
+    "learning_rate": ("learning rate", "learning_rate", "lr"),
+    "ece": ("expected calibration error", "ece"),
+    "batch_size": ("batch size", "batch_size"),
+    "warmup": ("warmup",),
+}
+
+# Mutually exclusive qualifier/role groups: canonical_label -> alias tokens.
+QUALIFIER_GROUPS: tuple[dict[str, tuple[str, ...]], ...] = (
+    {
+        "train": ("train", "training"),
+        "validation": ("val", "validation", "dev"),
+        "test": ("test", "testing", "held-out", "heldout"),
+    },
+    {
+        "baseline": ("baseline",),
+        "proposed": ("proposed",),
+    },
+    {
+        "before": ("before", "initial"),
+        "after": ("after", "final"),
+    },
+    {
+        "min": ("min", "minimum"),
+        "max": ("max", "maximum"),
+        "mean": ("mean", "average", "avg"),
+        "median": ("median",),
+    },
+    {
+        "absolute": ("absolute",),
+        "relative": ("relative",),
+    },
 )
+
+_GENERIC_NAME_STOPWORDS: set[str] = {
+    "a",
+    "an",
+    "the",
+    "of",
+    "in",
+    "on",
+    "for",
+    "to",
+    "by",
+    "with",
+    "model",
+    "classifier",
+    "metric",
+    "value",
+    "score",
+    "rate",
+    "set",
+    "split",
+    "first",
+    "second",
+    "base",
+    "prop",
+    "target",
+    "result",
+}
 
 
 def normalize_unit(unit: str) -> str:
@@ -86,6 +174,41 @@ def _parse_decimal(value: float | int | str) -> Decimal | None:
     except InvalidOperation:
         return None
     return dec if dec.is_finite() else None
+
+
+def _normalize_phrase_text(text: str) -> str:
+    """Normalize underscores/punctuation to spaces for phrase matching while keeping hyphens."""
+    return " ".join(re.sub(r"[_/]+", " ", text.lower()).split())
+
+
+def extract_metric_identities(text: str) -> set[str]:
+    """Identify canonical metric identities present in ``text``."""
+    norm = _normalize_phrase_text(text)
+    found: set[str] = set()
+    for canonical, aliases in METRIC_IDENTITY_ALIASES.items():
+        for alias in aliases:
+            alias_norm = _normalize_phrase_text(alias)
+            pattern = rf"(?<![a-z0-9]){re.escape(alias_norm)}(?![a-z0-9])"
+            if re.search(pattern, norm):
+                found.add(canonical)
+                break
+    return found
+
+
+def extract_qualifiers(text: str) -> list[set[str]]:
+    """Return one set of matched canonical qualifiers per mutually exclusive group."""
+    norm = _normalize_phrase_text(text)
+    results: list[set[str]] = []
+    for group in QUALIFIER_GROUPS:
+        matched: set[str] = set()
+        for canonical, aliases in group.items():
+            for alias in aliases:
+                pattern = rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])"
+                if re.search(pattern, norm):
+                    matched.add(canonical)
+                    break
+        results.append(matched)
+    return results
 
 
 def _build_display_excerpt(
@@ -127,63 +250,307 @@ def _extract_numeric_mentions(text: str) -> list[tuple[Decimal, str, str]]:
     return mentions
 
 
-def _split_clauses(text: str) -> list[str]:
-    """Split text into sentence/line clauses for local metric-to-number association checks."""
-    return [part.strip() for part in re.split(r"(?<=[.!?])\s+|\n+|;\s*", text) if part.strip()]
+def _split_clauses_with_spans(text: str) -> list[tuple[int, int, str]]:
+    """Split trusted text into sentence/line/table-row clauses preserving exact character spans."""
+    spans: list[tuple[int, int, str]] = []
+    sep_re = re.compile(r"(?<=[.!?])\s+|\r?\n+|;\s*")
+    start = 0
+    for match in sep_re.finditer(text):
+        seg = text[start : match.start()]
+        stripped = seg.strip()
+        if stripped:
+            lead = len(seg) - len(seg.lstrip())
+            c_start = start + lead
+            spans.append((c_start, c_start + len(stripped), stripped))
+        start = match.end()
+    tail = text[start:]
+    stripped_tail = tail.strip()
+    if stripped_tail:
+        lead = len(tail) - len(tail.lstrip())
+        c_start = start + lead
+        spans.append((c_start, c_start + len(stripped_tail), stripped_tail))
+    return spans
 
 
-def _qualifier_tokens(text: str) -> set[str]:
-    return set(re.findall(r"[a-z]+", text.lower()))
+def _split_compound_numeric_subclauses(clause: str) -> list[str]:
+    """Split '90% accuracy and 85% precision' into local sub-clauses when each part has a number.
+
+    Intentionally does NOT split 'respectively' constructions so they are flagged as ambiguous.
+    """
+    if re.search(r"\brespectively\b", clause, re.IGNORECASE):
+        return [clause]
+    parts = [p.strip() for p in re.split(r"\s+\band\b\s+|,\s+", clause) if p.strip()]
+    if len(parts) >= 2 and all(_extract_numeric_mentions(p) for p in parts):
+        return parts
+    return [clause]
 
 
-def _check_clause_association(
-    supporting_text: str,
+def _recover_trusted_clauses(full_text: str, quote: str) -> list[list[str]]:
+    """For every verbatim occurrence of ``quote`` in ``full_text``, recover its trusted clauses."""
+    clause_spans = _split_clauses_with_spans(full_text)
+    if not clause_spans:
+        return []
+
+    occurrences: list[list[str]] = []
+    search_start = 0
+    while True:
+        idx = full_text.find(quote, search_start)
+        if idx == -1:
+            break
+        q_end = idx + len(quote)
+        covering = [
+            c_text for c_start, c_end, c_text in clause_spans if c_start < q_end and c_end > idx
+        ]
+        if covering:
+            occurrences.append(covering)
+        search_start = idx + 1
+    return occurrences
+
+
+def _check_single_clause_against_fact(
+    clause: str,
     fact: ExtractedFact,
     target_val: Decimal,
     target_unit: str,
-) -> tuple[bool, str | None]:
-    """Verify the target numeric value is not solely bound to a conflicting metric qualifier."""
-    clauses = _split_clauses(supporting_text)
-    if len(clauses) <= 1:
-        return True, None
+) -> tuple[bool, str | None, str | None]:
+    """Evaluate one trusted source clause against ``fact``.
 
-    matching_clauses = [
-        clause
-        for clause in clauses
-        if any(
-            val == target_val and unit == target_unit
-            for val, unit, _ in _extract_numeric_mentions(clause)
-        )
-    ]
-    if not matching_clauses:
-        return False, "Numeric value not found in any clause."
-
-    fact_tokens = _qualifier_tokens(f"{fact.name} {fact.context}")
-    # Identify qualifiers explicitly requested by the fact (e.g. 'test', 'baseline').
-    for group in _QUALIFIER_GROUPS:
-        requested = fact_tokens & group
-        if not requested:
-            continue
-        # Does at least one clause containing the target value match the requested qualifier
-        # (or remain qualifier-neutral)?
-        matched_requested = False
-        has_conflicting_only = False
-        for clause in matching_clauses:
-            clause_quals = _qualifier_tokens(clause) & group
-            if clause_quals & requested:
-                matched_requested = True
-                break
-            if clause_quals and not (clause_quals & requested):
-                has_conflicting_only = True
-        if not matched_requested and has_conflicting_only:
+    Returns ``(ok, error_code, error_message)``.
+    """
+    # Complex paired constructions ('Training and test accuracies were 95% and 80%, respectively.')
+    # cannot be safely resolved by simple clause matching; abstain rather than guessing.
+    if re.search(r"\brespectively\b", clause, re.IGNORECASE):
+        mentions = _extract_numeric_mentions(clause)
+        if len(mentions) >= 2:
             return (
                 False,
-                f"Metric qualifier mismatch for fact '{fact.name}': value {fact.value}{fact.unit} "
-                "appears only in a clause with conflicting qualifier(s) outside "
-                f"{sorted(requested)}.",
+                "AMBIGUOUS_METRIC_ASSOCIATION",
+                f"Ambiguous paired construction ('respectively') for fact '{fact.name}' in "
+                f"clause: {clause!r}.",
             )
 
-    return True, None
+    subclauses = _split_compound_numeric_subclauses(clause)
+    matching_subs = [
+        sub
+        for sub in subclauses
+        if any(
+            val == target_val and unit == target_unit
+            for val, unit, _ in _extract_numeric_mentions(sub)
+        )
+    ]
+    if not matching_subs:
+        return (
+            False,
+            "UNSUPPORTED_NUMERICAL_VALUE",
+            f"Exact value {fact.value}{fact.unit} not found in recovered clause.",
+        )
+
+    fact_desc = f"{fact.name} {fact.context}"
+    fact_metrics = extract_metric_identities(fact_desc)
+    fact_quals = extract_qualifiers(fact_desc)
+
+    last_code = "AMBIGUOUS_METRIC_ASSOCIATION"
+    last_msg = f"Ambiguous metric association for fact '{fact.name}'."
+
+    for sub in matching_subs:
+        sub_metrics = extract_metric_identities(sub)
+        sub_quals = extract_qualifiers(sub)
+
+        # 1. Metric identity check
+        if fact_metrics:
+            if sub_metrics and not (sub_metrics & fact_metrics):
+                last_code = "METRIC_MISMATCH"
+                last_msg = (
+                    f"Metric mismatch for fact '{fact.name}': claimed {sorted(fact_metrics)}, "
+                    f"but trusted source clause specifies {sorted(sub_metrics)} ({sub!r})."
+                )
+                continue
+            if not sub_metrics:
+                # Clause names no recognized metric -> check parent clause for conflicts.
+                parent_metrics = extract_metric_identities(clause)
+                if parent_metrics and not (parent_metrics & fact_metrics):
+                    last_code = "METRIC_MISMATCH"
+                    last_msg = (
+                        f"Metric mismatch for fact '{fact.name}': claimed {sorted(fact_metrics)}, "
+                        f"but trusted source context specifies {sorted(parent_metrics)}."
+                    )
+                    continue
+        else:
+            # Unknown metric: require at least one meaningful fact-name token in the clause
+            # if the clause already names a different known canonical metric.
+            raw_tokens = set(re.findall(r"[a-z][a-z0-9]+", _normalize_phrase_text(fact.name)))
+            qual_tokens = {
+                alias for grp in QUALIFIER_GROUPS for aliases in grp.values() for alias in aliases
+            }
+            meaningful = raw_tokens - _GENERIC_NAME_STOPWORDS - qual_tokens
+            sub_norm = _normalize_phrase_text(sub)
+            if meaningful:
+                has_token = any(
+                    re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", sub_norm)
+                    for tok in meaningful
+                )
+                if not has_token and sub_metrics:
+                    last_code = "METRIC_MISMATCH"
+                    last_msg = (
+                        f"Metric mismatch for unknown metric '{fact.name}': trusted source clause "
+                        f"specifies {sorted(sub_metrics)} without '{fact.name}'."
+                    )
+                    continue
+                if not has_token:
+                    last_code = "AMBIGUOUS_METRIC_ASSOCIATION"
+                    last_msg = (
+                        f"Ambiguous metric association for unknown metric '{fact.name}': "
+                        f"no explicit metric support in trusted source clause ({sub!r})."
+                    )
+                    continue
+
+        # 2. Mutually exclusive qualifier/role checks (split, baseline/proposed, mean/median, etc.)
+        qual_failed = False
+        for req_q, sub_q in zip(fact_quals, sub_quals, strict=True):
+            if not req_q:
+                continue
+            if sub_q and not (sub_q & req_q):
+                last_code = "METRIC_MISMATCH"
+                last_msg = (
+                    f"Metric qualifier mismatch for fact '{fact.name}': claimed {sorted(req_q)}, "
+                    f"but trusted source clause specifies {sorted(sub_q)} ({sub!r})."
+                )
+                qual_failed = True
+                break
+            if len(sub_q) > 1 and (sub_q - req_q):
+                # Indivisible sub-clause mentions conflicting qualifiers (e.g. train & test).
+                last_code = "AMBIGUOUS_METRIC_ASSOCIATION"
+                last_msg = (
+                    f"Ambiguous qualifier association for fact '{fact.name}': trusted clause "
+                    f"contains multiple conflicting qualifiers {sorted(sub_q)} ({sub!r})."
+                )
+                qual_failed = True
+                break
+        if qual_failed:
+            continue
+
+        # 3. Also check if sub-clause has NO qualifier for a group, whether parent clause has a
+        # conflicting qualifier (e.g. split sub-clause inside a single sentence).
+        parent_quals = extract_qualifiers(clause)
+        parent_failed = False
+        for req_q, sub_q, par_q in zip(fact_quals, sub_quals, parent_quals, strict=True):
+            if req_q and not sub_q and par_q and not (par_q & req_q):
+                last_code = "METRIC_MISMATCH"
+                last_msg = (
+                    f"Metric qualifier mismatch for fact '{fact.name}': claimed {sorted(req_q)}, "
+                    f"but trusted source context specifies {sorted(par_q)}."
+                )
+                parent_failed = True
+                break
+        if parent_failed:
+            continue
+
+        return True, None, None
+
+    return False, last_code, last_msg
+
+
+def verify_fact_against_citation(
+    fact: ExtractedFact,
+    citation: ValidatedCitation,
+) -> tuple[bool, str | None, str | None]:
+    """Verify an ``ExtractedFact`` against a ``ValidatedCitation`` using trusted source context.
+
+    Returns ``(ok, error_code, error_message)``.
+    """
+    target_val = _parse_decimal(fact.value)
+    if target_val is None:
+        return (
+            False,
+            "UNSUPPORTED_NUMERICAL_VALUE",
+            f"Rejected fact '{fact.name}': non-numeric value {fact.value!r}.",
+        )
+
+    supporting_quote = fact.quote.strip() if fact.quote is not None else citation.quote.strip()
+    if not supporting_quote or supporting_quote not in citation.full_text:
+        return (
+            False,
+            "UNSUPPORTED_NUMERICAL_VALUE",
+            f"Rejected fact '{fact.name}': supporting quote not found verbatim in stored chunk.",
+        )
+
+    target_unit = normalize_unit(fact.unit)
+    quote_mentions = _extract_numeric_mentions(supporting_quote)
+    exact_quote_matches = [m for m in quote_mentions if m[0] == target_val and m[1] == target_unit]
+    if not exact_quote_matches:
+        val_only = [m for m in quote_mentions if m[0] == target_val]
+        if val_only:
+            found_units = sorted({m[1] or "<unitless>" for m in val_only})
+            return (
+                False,
+                "INCOMPATIBLE_UNITS",
+                f"Rejected fact '{fact.name}': unit mismatch "
+                f"(claimed {target_unit or '<unitless>'!r}, evidence has {found_units}).",
+            )
+        return (
+            False,
+            "UNSUPPORTED_NUMERICAL_VALUE",
+            f"Rejected fact '{fact.name}': exact value {fact.value}{fact.unit} not found "
+            "in supporting quote.",
+        )
+
+    # Recover trusted surrounding clause(s) from citation.full_text for every occurrence of quote.
+    occurrences = _recover_trusted_clauses(citation.full_text, supporting_quote)
+    if not occurrences:
+        return (
+            False,
+            "UNSUPPORTED_NUMERICAL_VALUE",
+            f"Rejected fact '{fact.name}': could not locate supporting quote in stored chunk.",
+        )
+
+    matched_occurrences = 0
+    first_err_code: str | None = None
+    first_err_msg: str | None = None
+
+    for occ_clauses in occurrences:
+        # Filter to clauses within this occurrence that actually contain the target number & unit.
+        num_clauses = [
+            c
+            for c in occ_clauses
+            if any(
+                val == target_val and unit == target_unit
+                for val, unit, _ in _extract_numeric_mentions(c)
+            )
+        ]
+        occ_ok = False
+        for clause in num_clauses:
+            ok, err_code, err_msg = _check_single_clause_against_fact(
+                clause, fact, target_val, target_unit
+            )
+            if ok:
+                occ_ok = True
+                break
+            if first_err_code is None:
+                first_err_code = err_code
+                first_err_msg = err_msg
+        if occ_ok:
+            matched_occurrences += 1
+
+    if matched_occurrences == 0:
+        return (
+            False,
+            first_err_code or "METRIC_MISMATCH",
+            first_err_msg or f"Rejected fact '{fact.name}': failed trusted source context check.",
+        )
+
+    # If a bare short quote (containing no metric/qualifier text itself) occurs multiple times
+    # in the chunk with conflicting contexts, reject as ambiguous rather than guessing.
+    if len(occurrences) > 1 and not extract_metric_identities(supporting_quote):
+        if matched_occurrences != len(occurrences) or matched_occurrences > 1:
+            return (
+                False,
+                "AMBIGUOUS_METRIC_ASSOCIATION",
+                f"Ambiguous short quote {supporting_quote!r} for fact '{fact.name}': appears "
+                f"{len(occurrences)} times in chunk '{citation.chunk_id}' without disambiguating "
+                "context.",
+            )
+
+    return True, None, None
 
 
 def validate_citations(
@@ -316,20 +683,26 @@ def validate_extracted_facts(
     allowed_document_ids: list[str] | None = None,
     max_display_chars: int = DEFAULT_MAX_DISPLAY_CHARS,
 ) -> EvidenceValidationResult:
-    """Validate numerical facts, verbatim quotes, units, metric associations, and conflicts."""
+    """Validate numerical facts, verbatim quotes, units, metric identity, and source context."""
     if not current_retrieval.selected_chunks:
         return EvidenceValidationResult(
             status="insufficient_evidence",
             missing_requirements=["No retrieved chunks available in current retrieval."],
         )
 
-    # First build candidate citations from all facts that include quotes (or chunk text fallback).
+    # Build candidate citations preserving distinct (chunk_id, quote) spans within the same chunk.
     retrieved_map = {c.chunk_id: c for c in current_retrieval.selected_chunks}
     cand_citations: list[CandidateCitation] = []
+    fact_quote_keys: list[tuple[str, str]] = []
     for fact in facts:
         chunk = retrieved_map.get(fact.source_chunk)
-        quote = fact.quote if fact.quote is not None else (chunk.text if chunk else "<missing>")
+        quote = (
+            fact.quote.strip()
+            if fact.quote is not None
+            else (chunk.text.strip() if chunk else "<missing>")
+        )
         cand_citations.append(CandidateCitation(chunk_id=fact.source_chunk, quote=quote))
+        fact_quote_keys.append((fact.source_chunk, quote))
 
     valid_citations, cit_rejected = validate_citations(
         cand_citations,
@@ -338,13 +711,16 @@ def validate_extracted_facts(
         allowed_document_ids=allowed_document_ids,
         max_display_chars=max_display_chars,
     )
-    valid_by_chunk = {c.chunk_id: c for c in valid_citations}
+    valid_by_pair: dict[tuple[str, str], ValidatedCitation] = {
+        (c.chunk_id, c.quote): c for c in valid_citations
+    }
 
     valid_facts: list[ExtractedFact] = []
+    used_pairs: set[tuple[str, str]] = set()
     rejected = list(cit_rejected)
 
-    for fact in facts:
-        cit = valid_by_chunk.get(fact.source_chunk)
+    for fact, pair_key in zip(facts, fact_quote_keys, strict=True):
+        cit = valid_by_pair.get(pair_key)
         if cit is None:
             rejected.append(
                 f"Rejected fact '{fact.name}': source_chunk '{fact.source_chunk}' "
@@ -352,47 +728,13 @@ def validate_extracted_facts(
             )
             continue
 
-        supporting_text = fact.quote if fact.quote is not None else cit.full_text
-        if supporting_text not in cit.full_text:
-            rejected.append(
-                f"Rejected fact '{fact.name}': supporting quote not found verbatim in chunk."
-            )
-            continue
-
-        target_val = _parse_decimal(fact.value)
-        if target_val is None:
-            rejected.append(f"Rejected fact '{fact.name}': non-numeric value {fact.value!r}.")
-            continue
-
-        target_unit = normalize_unit(fact.unit)
-        mentions = _extract_numeric_mentions(supporting_text)
-
-        # Require exact numeric value AND compatible unit (no substring false positives,
-        # no automatic 0.8 <-> 80% conflation).
-        exact_unit_matches = [m for m in mentions if m[0] == target_val and m[1] == target_unit]
-        if not exact_unit_matches:
-            # Diagnose whether value matched with wrong unit or value was absent.
-            val_only = [m for m in mentions if m[0] == target_val]
-            if val_only:
-                found_units = sorted({m[1] or "<unitless>" for m in val_only})
-                rejected.append(
-                    f"Rejected fact '{fact.name}': unit mismatch "
-                    f"(claimed {target_unit or '<unitless>'!r}, evidence has {found_units})."
-                )
-            else:
-                rejected.append(
-                    f"Rejected fact '{fact.name}': exact value {fact.value} not found in evidence."
-                )
-            continue
-
-        assoc_ok, assoc_err = _check_clause_association(
-            supporting_text, fact, target_val, target_unit
-        )
-        if not assoc_ok:
-            rejected.append(assoc_err or f"Ambiguous metric association for fact '{fact.name}'.")
+        ok, _, err_msg = verify_fact_against_citation(fact, cit)
+        if not ok:
+            rejected.append(err_msg or f"Rejected fact '{fact.name}': failed evidence check.")
             continue
 
         valid_facts.append(fact)
+        used_pairs.add(pair_key)
 
     # Detect conflicting values for the same normalized (name, context).
     conflicts: list[str] = []
@@ -422,11 +764,11 @@ def validate_extracted_facts(
     else:
         status = "supported"
 
-    # Keep only citations actually referenced by valid facts when facts were supplied.
-    used_chunk_ids = {f.source_chunk for f in valid_facts}
-    final_citations = (
-        [c for c in valid_citations if c.chunk_id in used_chunk_ids] if valid_facts else []
-    )
+    # Keep only accepted citations that actually support valid facts, relabeling sequentially.
+    kept_raw = [c for c in valid_citations if (c.chunk_id, c.quote) in used_pairs]
+    final_citations = [
+        c.model_copy(update={"label": f"[C{idx}]"}) for idx, c in enumerate(kept_raw, start=1)
+    ]
 
     return EvidenceValidationResult(
         status=status,

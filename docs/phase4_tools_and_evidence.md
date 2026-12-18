@@ -232,3 +232,46 @@ Evidence:
 - **No live LLM extraction yet:** Phase 4 validates candidate citations and `ExtractedFact` objects deterministically; Phase 5 will wire the Agno `Coordinator`, `ResearchAgent`, and `GeneralAgent` to produce these structured candidates via OpenRouter.
 - **Deterministic scope of validation:** Clause-level qualifier matching catches common split/model confusions (`train`/`val`/`test`, `baseline`/`proposed`) but does not replace semantic NLU for complex multi-clause prose.
 - **Phase 3 retrieval baseline untouched:** `eval/retrieval_queries.json`, sample documents, and query `R13` (`MARGIN_M`) remain unmodified.
+
+---
+
+## 16. Phase 4 Corrective Engineering Pass (Defects A & B)
+
+An independent audit of commit `eaa8338` identified two evidence-grounding defects that were reproduced in automated regression tests before being corrected.
+
+### Defect A — Numerical Metric Association (`src/evidence.py`)
+- **Reproduction before fix:** Against `"Training accuracy = 95%. Test accuracy = 80% on the held-out split."`, all three invalid facts returned `status='supported'`:
+  - **Case A1:** `name='test_accuracy'`, `value=95`, `unit='%'`, `quote='95%'`
+  - **Case A2:** `name='test_precision'`, `value=95`, `unit='%'`, `quote='Training accuracy = 95%.'`
+  - **Case A3:** `name='training_precision'`, `value=95`, `unit='%'`, `quote='Training accuracy = 95%.'`
+- **Root causes:**
+  1. `validate_extracted_facts()` validated against the model-supplied `fact.quote` string directly instead of recovering the surrounding trusted clause from `citation.full_text`, allowing a short quote (`"95%"`) to strip `"Training accuracy ="`.
+  2. `_check_clause_association()` returned `(True, None)` immediately whenever `len(clauses) <= 1`, bypassing checks on single-sentence quotes.
+  3. Only split/role qualifiers were checked; **metric identity** (`accuracy` vs `precision`, `recall`, `f1`, `loss`, `latency`, `throughput`, `sample_count`, `learning_rate`) was never verified.
+  4. `valid_by_chunk = {c.chunk_id: c}` overwrote distinct supporting spans when multiple legitimate facts came from the same chunk.
+- **Correction:**
+  - **Trusted source context recovery:** `_recover_trusted_clauses()` locates every verbatim occurrence of `quote` inside `citation.full_text` and recovers its surrounding sentence/line/table-row clause(s). Repeated bare short quotes with ambiguous contexts are rejected (`AMBIGUOUS_METRIC_ASSOCIATION`).
+  - **Explicit metric identity registry (`METRIC_IDENTITY_ALIASES`):** Normalizes aliases (e.g. `F1-score`, `F1 score`, `f1_score` -> `f1`) while strictly preventing cross-metric substitution (`accuracy != precision`, `precision != recall`, `latency != throughput`). Unknown metrics without explicit source support are rejected rather than silently accepted.
+  - **Expanded qualifier/role groups (`QUALIFIER_GROUPS`):** Enforces `train`/`validation`/`test`, `baseline`/`proposed`, `before`/`after`, `min`/`max`/`mean`/`median`, and `absolute`/`relative` even on single-clause quotes.
+  - **Compound vs complex constructions:** Splits cleanly separable numeric compound clauses (`"90% accuracy and 85% precision"`) while abstaining (`AMBIGUOUS_METRIC_ASSOCIATION`) on paired `"respectively"` constructions (`"Training and test accuracies were 95% and 80%, respectively."`).
+  - **Multi-span chunk indexing:** Keys citations by `(chunk_id, quote)` rather than `chunk_id` alone.
+
+### Defect B — Document-Grounded Calculation Without Citations (`src/calculations.py`)
+- **Reproduction before fix:** Calling `execute_grounded_calculation()` on `baseline_accuracy=72%` and `proposed_accuracy=81%` with `citations=[]` returned `status='supported'`, `value=12.5`.
+- **Root cause:** `execute_grounded_calculation()` filtered `citations` by `chunk_id` without requiring non-empty citations, verifying per-operand citation coverage, or re-checking each operand against its cited passage's trusted text.
+- **Correction & Validation Boundary:**
+  - `execute_grounded_calculation()` now rejects empty citations (`MISSING_SOURCE_CITATIONS`), rejects missing/partial/unrelated operand citations (`MISSING_OPERAND_EVIDENCE`), re-verifies every operand against its matched `ValidatedCitation` via `verify_fact_against_citation()` (blocking tampered/substituted values, metric mismatches, unit mismatches, and swapped roles), and verifies cross-operand metric identity compatibility (`METRIC_MISMATCH`).
+  - Added `validate_and_execute_grounded_calculation()` as the single application-controlled trust boundary combining live DuckDB + current-retrieval + scope + stale-chunk validation with grounded calculation so a future LLM can never self-declare facts validated.
+  - **Standalone vs Grounded Arithmetic:** Standalone calculator (`evaluate_expression("((81 - 72) / 72) * 100")`) remains usable without citations (`rag_used=False`); document-grounded calculation strictly requires verified supporting citations (`rag_used=True`).
+
+### Why Source Existence Alone Is Insufficient
+A number appearing verbatim inside a retrieved chunk proves only **lexical existence**, not **factual support**: `"95%"` exists in `"Training accuracy = 95%. Test accuracy = 80%."`, yet claiming `test_accuracy = 95%` or `training_precision = 95%` is factually false. Reliable grounding requires recovering the trusted surrounding clause, verifying metric identity, qualifier/role alignment, numeric boundaries, units, and per-operand citation provenance.
+
+### Verified Examples After Correction
+- **Example A (Rejected metric/split claim):** Claiming `test_accuracy = 95%` (with `quote='95%'`) against `"Training accuracy = 95%. Test accuracy = 80% on the held-out split."` -> `status='invalid_evidence'`, `valid_facts=[]` (`Metric qualifier mismatch: claimed ['test'], but trusted source clause specifies ['train']`).
+- **Example B (Rejected ungrounded calculation):** `execute_grounded_calculation(relative_percentage_change, [72%, 81%], citations=[])` -> `status='invalid_evidence'`, `value=None`, `error_code='MISSING_SOURCE_CITATIONS'`.
+- **Example C (Verified same-chunk `72% -> 81%` calculation):** Against `"Baseline accuracy was 72%. Proposed accuracy was 81%."` via `validate_and_execute_grounded_calculation()` -> `status='supported'`, `value=12.5` (`%`), `absolute_difference=9.0` (`percentage points`), retaining both distinct supporting citations `[C1]` and `[C2]` from the same chunk.
+
+### Updated Existing Tests
+Three pre-existing unit tests in `tests/test_grounded_calculations.py` (`test_latency_reduction_direction_aware_vs_neutral`, `test_incompatible_units_contexts_and_conflicts`, and `test_addition_subtraction_ratio_and_swapped_operands`) previously used placeholder citation quotes without matching metric/unit text (e.g., `"a"`, `"b"`, `"80"` without `"ms"`). They were updated to supply legitimate grounded quotes so they test their intended behaviors under the strengthened provenance contract.
+

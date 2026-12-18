@@ -358,3 +358,208 @@ def test_prompt_injection_document_treated_as_untrusted_data(tmp_path: Path) -> 
         assert "99,999" not in res.valid_citations[0].quote
     finally:
         store.close()
+
+
+def test_defect_a_short_quote_and_metric_identity_rejections(tmp_path: Path) -> None:
+    """Regression reproduction for independently audited Defect A (Cases A1, A2, A3)."""
+    store, embedder, ids = _setup_evidence_store(tmp_path)
+    try:
+        ret = retrieve(
+            store,
+            RetrievalRequest(
+                query="Training accuracy Test accuracy",
+                document_ids=[ids["metrics"]],
+                candidate_top_k=4,
+                final_top_k=4,
+            ),
+            embedding_service=embedder,
+        )
+        chunk = ret.selected_chunks[0]
+
+        # CASE A1: Short quote '95%' strips 'Training accuracy =' context
+        res_a1 = validate_extracted_facts(
+            [
+                ExtractedFact(
+                    name="test_accuracy",
+                    value=95,
+                    unit="%",
+                    source_chunk=chunk.chunk_id,
+                    quote="95%",
+                )
+            ],
+            ret,
+            store,
+        )
+        assert res_a1.status in ("invalid_evidence", "insufficient_evidence")
+        assert res_a1.valid_facts == []
+
+        # CASE A2: Wrong metric identity + wrong split ('test_precision' vs 'Training accuracy')
+        res_a2 = validate_extracted_facts(
+            [
+                ExtractedFact(
+                    name="test_precision",
+                    value=95,
+                    unit="%",
+                    source_chunk=chunk.chunk_id,
+                    quote="Training accuracy = 95%.",
+                )
+            ],
+            ret,
+            store,
+        )
+        assert res_a2.status in ("invalid_evidence", "insufficient_evidence")
+        assert res_a2.valid_facts == []
+
+        # CASE A3: Matching split ('training') but wrong metric identity ('precision' vs 'accuracy')
+        res_a3 = validate_extracted_facts(
+            [
+                ExtractedFact(
+                    name="training_precision",
+                    value=95,
+                    unit="%",
+                    source_chunk=chunk.chunk_id,
+                    quote="Training accuracy = 95%.",
+                )
+            ],
+            ret,
+            store,
+        )
+        assert res_a3.status in ("invalid_evidence", "insufficient_evidence")
+        assert res_a3.valid_facts == []
+
+        # Positive short-quote check: '95%' uniquely resolves to Training accuracy when claimed
+        # accurately as training_accuracy.
+        res_ok_short = validate_extracted_facts(
+            [
+                ExtractedFact(
+                    name="training_accuracy",
+                    value=95,
+                    unit="%",
+                    source_chunk=chunk.chunk_id,
+                    quote="95%",
+                )
+            ],
+            ret,
+            store,
+        )
+        assert res_ok_short.status == "supported"
+        assert len(res_ok_short.valid_facts) == 1
+    finally:
+        store.close()
+
+
+def test_metric_identities_qualifiers_passages_a_through_f_and_boundaries(tmp_path: Path) -> None:
+    """Verify metric identity, qualifier/role isolation, complex clauses, and numeric bounds."""
+    store = Store(str(tmp_path / "qualifiers.duckdb"), load_embedding_model=False)
+    embedder = OfflineHashEmbeddingService(embedding_dimension=384)
+    tok = DeterministicTestTokenizer()
+    try:
+        doc_path = tmp_path / "passages.md"
+        doc_path.write_text(
+            (
+                "# Benchmark Passages\n\n"
+                "Precision = 92%. Recall = 87%.\n"
+                "The baseline model achieved 75% accuracy. "
+                "The proposed model achieved 90% accuracy.\n"
+                "Mean latency was 120 ms. Median latency was 95 ms.\n"
+                "Training and test accuracies were 95% and 80%, respectively.\n"
+                "The model achieved 90% accuracy and 85% precision.\n"
+                "Macro F1-score was 0.891 with learning rate 1.0e-3.\n"
+                "Signed offset was -10 with 1,000 samples and latency 100 ms.\n"
+                "Gain was 95 percentage points. Score was 95%.\n"
+            ),
+            encoding="utf-8",
+        )
+        r = ingest_file(store, doc_path, tokenizer=tok, generate_embeddings=False)
+        assert r.document_id is not None
+        store.embed_pending_documents(embedder)
+
+        ret = retrieve(
+            store,
+            RetrievalRequest(
+                query="Precision Recall baseline proposed latency accuracy F1-score samples",
+                document_ids=[r.document_id],
+                candidate_top_k=4,
+                final_top_k=4,
+            ),
+            embedding_service=embedder,
+        )
+        chunk = ret.selected_chunks[0]
+
+        def _val(
+            name: str, value: float | int | str, unit: str, quote: str
+        ) -> tuple[str, list[str]]:
+            out = validate_extracted_facts(
+                [
+                    ExtractedFact(
+                        name=name,
+                        value=value,
+                        unit=unit,
+                        source_chunk=chunk.chunk_id,
+                        quote=quote,
+                    )
+                ],
+                ret,
+                store,
+            )
+            return out.status, out.rejected_reasons
+
+        # Passage B: Precision vs Recall
+        assert _val("precision", 92, "%", "Precision = 92%.")[0] == "supported"
+        assert _val("recall", 87, "%", "Recall = 87%.")[0] == "supported"
+        assert _val("recall", 92, "%", "Precision = 92%.")[0] == "invalid_evidence"
+        assert _val("precision", 87, "%", "Recall = 87%.")[0] == "invalid_evidence"
+
+        # Passage C: Baseline vs Proposed
+        assert _val("baseline_accuracy", 75, "%", "75%")[0] == "supported"
+        assert _val("proposed_accuracy", 75, "%", "75%")[0] == "invalid_evidence"
+
+        # Passage D: Mean vs Median & Latency vs Throughput
+        assert _val("mean_latency", 120, "ms", "Mean latency was 120 ms.")[0] == "supported"
+        assert _val("median_latency", 95, "ms", "Median latency was 95 ms.")[0] == "supported"
+        assert (
+            _val("median_latency", 120, "ms", "Mean latency was 120 ms.")[0] == "invalid_evidence"
+        )
+        assert (
+            _val("mean_throughput", 120, "ms", "Mean latency was 120 ms.")[0] == "invalid_evidence"
+        )
+
+        # Passage E: 'respectively' must abstain (ambiguous) rather than guess
+        status_e, reasons_e = _val(
+            "training_accuracy",
+            95,
+            "%",
+            "Training and test accuracies were 95% and 80%, respectively.",
+        )
+        assert status_e == "invalid_evidence"
+        assert any("respectively" in msg.lower() for msg in reasons_e)
+
+        # Passage F: Compound sentence '90% accuracy and 85% precision'
+        q_f = "The model achieved 90% accuracy and 85% precision."
+        assert _val("accuracy", 90, "%", q_f)[0] == "supported"
+        assert _val("precision", 85, "%", q_f)[0] == "supported"
+        assert _val("accuracy", 85, "%", q_f)[0] == "invalid_evidence"
+        assert _val("precision", 90, "%", q_f)[0] == "invalid_evidence"
+
+        # F1 alias normalization + scientific notation equivalence (1.0e-3 == 0.001)
+        assert _val("f1_score", 0.891, "", "Macro F1-score was 0.891")[0] == "supported"
+        assert _val("learning_rate", 0.001, "", "learning rate 1.0e-3.")[0] == "supported"
+
+        # Unknown metric with no explicit support rejected
+        assert _val("mystery_metric", 92, "%", "Precision = 92%.")[0] == "invalid_evidence"
+
+        # Numeric boundary & unit checks: -10 vs 10, 1,000 vs 100, 95% vs 95 pp, 100 ms vs 100 s
+        assert _val("offset", -10, "", "Signed offset was -10")[0] == "supported"
+        assert _val("offset", 10, "", "Signed offset was -10")[0] == "invalid_evidence"
+        assert _val("sample_count", 100, "samples", "1,000 samples")[0] == "invalid_evidence"
+        assert _val("gain", 95, "%", "Gain was 95 percentage points.")[0] == "invalid_evidence"
+        assert _val("latency", 100, "seconds", "latency 100 ms.")[0] == "invalid_evidence"
+
+        # Ambiguous bare short quote appearing multiple times ('95%' in 2 clauses)
+        status_amb, reasons_amb = _val("accuracy", 95, "%", "95%")
+        assert status_amb == "invalid_evidence"
+        assert any(
+            "ambiguous" in msg.lower() or "respectively" in msg.lower() for msg in reasons_amb
+        )
+    finally:
+        store.close()
