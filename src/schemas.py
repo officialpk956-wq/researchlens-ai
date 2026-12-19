@@ -432,6 +432,10 @@ class ResearchDiagnostics(BaseModel):
     execution_mode: Literal["native_tool_calling", "deterministic_fallback", "none"] = "none"
     candidate_output_present: bool = False
     candidate_sufficient_evidence: bool | None = None
+    model_claimed_sufficient: bool | None = None
+    deterministic_evidence_sufficient: bool = False
+    model_sufficiency_overridden: bool = False
+    override_reason: str | None = None
     citations_before_validation: int = Field(default=0, ge=0)
     citations_after_validation: int = Field(default=0, ge=0)
     facts_before_validation: int = Field(default=0, ge=0)

@@ -860,6 +860,10 @@ def build_workflow(
             cand_out: CandidateResearchOutput | None,
             val: EvidenceValidationResult | None,
             abstention_branch: str | None,
+            model_claimed_sufficient: bool | None = None,
+            deterministic_evidence_sufficient: bool = False,
+            model_sufficiency_overridden: bool = False,
+            override_reason: str | None = None,
         ) -> ResearchDiagnostics:
             exec_mode: Any = (
                 "deterministic_fallback"
@@ -875,6 +879,10 @@ def build_workflow(
                 candidate_sufficient_evidence=(
                     cand_out.sufficient_evidence if cand_out is not None else None
                 ),
+                model_claimed_sufficient=model_claimed_sufficient,
+                deterministic_evidence_sufficient=deterministic_evidence_sufficient,
+                model_sufficiency_overridden=model_sufficiency_overridden,
+                override_reason=override_reason,
                 citations_before_validation=len(cand_out.citations) if cand_out is not None else 0,
                 citations_after_validation=len(val.valid_citations) if val is not None else 0,
                 facts_before_validation=len(cand_out.facts) if cand_out is not None else 0,
@@ -987,6 +995,10 @@ def build_workflow(
 
         # Phase 4 deterministic validation of candidate citations and extracted numerical facts.
         abstention_branch: str | None = None
+        model_claimed_sufficient: bool | None = None
+        deterministic_evidence_sufficient = False
+        model_sufficiency_overridden = False
+        override_reason: str | None = None
         if candidate_out is None or not retrieval.selected_chunks:
             abstention_branch = "no_retrieved_chunks"
             validation = EvidenceValidationResult(
@@ -1030,6 +1042,27 @@ def build_workflow(
                     store,
                     allowed_document_ids=ctx.effective_scope,
                 )
+                # On hybrid queries, also validate candidate_out.citations so an invalid or
+                # tampered citation cannot be silently ignored by deterministic readiness.
+                if candidate_out.citations and is_hybrid:
+                    _, hybrid_cit_rej = validate_citations(
+                        candidate_out.citations,
+                        retrieval,
+                        store,
+                        allowed_document_ids=ctx.effective_scope,
+                    )
+                    if hybrid_cit_rej:
+                        validation = validation.model_copy(
+                            update={
+                                "status": (
+                                    "partial" if validation.valid_citations else "invalid_evidence"
+                                ),
+                                "rejected_reasons": [
+                                    *validation.rejected_reasons,
+                                    *hybrid_cit_rej,
+                                ],
+                            }
+                        )
                 # Preserve any additional valid verbatim citations not already covered by facts.
                 if candidate_out.citations and not is_hybrid:
                     extra_cits, _ = validate_citations(
@@ -1081,18 +1114,43 @@ def build_workflow(
                     conflicts=candidate_out.conflicts,
                 )
 
-            # Answer-level numerical grounding & safe partial-evidence handling:
-            # 1. Never authorize candidate_out.answer blindly on partial validation.
-            # 2. Never let unsupported numerical claims slip through via facts=[] + valid citation.
-            # 3. Never copy untrusted model missing_information/conflicts into FinalResponse.answer.
-            sufficient = (
-                candidate_out.sufficient_evidence
-                and validation.status in ("supported", "partial")
-                and bool(validation.valid_citations)
-            )
+            # Trust-boundary policy:
+            # - candidate_out.sufficient_evidence is advisory only.
+            # - For hybrid requests, deterministic readiness from Phase 4 validation governs
+            #   handoff to GeneralAgent + grounded calculator so a conservative model Boolean
+            #   cannot veto complete, validated operands and citations.
+            # - Non-hybrid document answers remain conservative and never override false.
+            model_claimed_sufficient = bool(candidate_out.sufficient_evidence)
+            if is_hybrid:
+                cited_chunk_ids = {vc.chunk_id for vc in validation.valid_citations}
+                operands_cited = len(validation.valid_facts) >= 2 and all(
+                    f.source_chunk in cited_chunk_ids for f in validation.valid_facts
+                )
+                deterministic_evidence_sufficient = (
+                    validation.status == "supported"
+                    and operands_cited
+                    and not validation.rejected_reasons
+                    and not validation.missing_requirements
+                )
+                model_sufficiency_overridden = (
+                    deterministic_evidence_sufficient and not model_claimed_sufficient
+                )
+                override_reason = (
+                    "hybrid_required_operands_validated" if model_sufficiency_overridden else None
+                )
+                sufficient = deterministic_evidence_sufficient
+            else:
+                deterministic_evidence_sufficient = validation.status in (
+                    "supported",
+                    "partial",
+                ) and bool(validation.valid_citations)
+                model_sufficiency_overridden = False
+                override_reason = None
+                sufficient = model_claimed_sufficient and deterministic_evidence_sufficient
+
             answer_grounded = True
             answer_violations: list[str] = []
-            if sufficient:
+            if sufficient and not model_sufficiency_overridden:
                 answer_grounded, answer_violations = verify_answer_numerical_grounding(
                     candidate_out.answer,
                     validation.valid_citations,
@@ -1100,13 +1158,28 @@ def build_workflow(
                 )
 
             if not sufficient:
-                if not candidate_out.sufficient_evidence:
+                if not model_claimed_sufficient and not validation.rejected_reasons:
                     abstention_branch = "model_claimed_insufficient"
-                elif numeric_facts and not validation.valid_facts:
+                elif (
+                    is_hybrid
+                    and not validation.rejected_reasons
+                    and len(validation.valid_facts) < 2
+                ):
+                    abstention_branch = "hybrid_insufficient_facts"
+                elif numeric_facts and (
+                    not validation.valid_facts or (is_hybrid and len(validation.valid_facts) < 2)
+                ):
                     abstention_branch = "fact_validation_failed"
                 else:
                     abstention_branch = "citation_validation_failed"
                 answer_text = "Insufficient verified evidence in the authorized documents."
+            elif model_sufficiency_overridden:
+                # Never reuse a model answer claiming evidence is missing when overriding
+                # hybrid sufficiency from deterministic validation.
+                answer_text = build_verified_evidence_answer(
+                    validation.valid_citations,
+                    partial_omission_note=False,
+                )
             elif validation.status == "partial" or not answer_grounded:
                 # Replace unverified/partial draft with strictly trusted verbatim evidence.
                 answer_text = build_verified_evidence_answer(
@@ -1150,6 +1223,10 @@ def build_workflow(
             cand_out=candidate_out,
             val=validation,
             abstention_branch=abstention_branch,
+            model_claimed_sufficient=model_claimed_sufficient,
+            deterministic_evidence_sufficient=deterministic_evidence_sufficient,
+            model_sufficiency_overridden=model_sufficiency_overridden,
+            override_reason=override_reason,
         )
         ctx.final_status = (
             "answered" if research_res.sufficient_evidence else "insufficient_evidence"

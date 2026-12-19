@@ -183,6 +183,22 @@ REM Priority 3: Local AgentOS for browser Control Plane verification (http://127
 - **OpenRouter path preserved:** OpenRouter retains native `search_documents` tool calling (`create_research_agent` without JSON mode) plus manual Pydantic validation and one-shot repair unchanged.
 - **No Groq request ever combines tools and JSON mode:** Enforced structurally by separate agent factories and verified by a strict HTTP 400 mock guard.
 
+---
+
+## 12. Groq Compatibility Live Results (`E10` Pass + `E05` Trust-Boundary Fix, Commit `56a92b7`)
+
+### Observed Live Results (Preserved, Not Overwritten)
+- **`E10` (`eval/results/end_to_end_groq_e10_compat_rerun.json`):** **Passed `1/1`** with **`2` HTTP calls** (`1` Coordinator + `1` tool-free Groq JSON-mode Research synthesis), confirming the Groq deterministic-retrieval compatibility path end-to-end.
+- **`E05` (`eval/results/end_to_end_groq_e05_compat_rerun.json`):** Routed accurately to `hybrid`, retrieved `baseline.md` and `proposed.md`, validated **`2/2` citations** and **`2/2` numerical facts** with `evidence_rejection_codes=[]` and `provider_error_category=null`, but returned `insufficient_evidence` solely because the model returned `candidate_sufficient_evidence=false`.
+
+### Root Cause (Trust-Boundary Defect, Not Retrieval Failure)
+- `src/workflow.py` previously required the untrusted model Boolean `candidate_out.sufficient_evidence` to be `True` even when Phase 4 deterministic validation accepted all required hybrid operands and citations. That allowed a model-supplied control flag to veto application-owned evidence validation.
+
+### Fix Implemented
+- Derived hybrid readiness strictly from trusted Phase 4 validation (`validation.status == "supported"`, `>= 2` validated numerical facts, all operands backed by validated citations, zero rejected/missing requirements), overriding `candidate_out.sufficient_evidence=False` with `override_reason="hybrid_required_operands_validated"` and building the handoff from verified evidence rather than the model's abstention text.
+- Kept non-hybrid `document` queries conservative (never overriding `sufficient_evidence=False`) and added transparent diagnostic fields (`model_claimed_sufficient`, `deterministic_evidence_sufficient`, `model_sufficiency_overridden`, `override_reason`) to `ResearchDiagnostics`.
+
+
 
 
 
