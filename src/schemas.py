@@ -421,6 +421,26 @@ class ToolExecutionRecord(BaseModel):
     error_code: str | None = None
 
 
+class ResearchDiagnostics(BaseModel):
+    """Sanitized structured diagnostics for evaluation/traces (never exposed in user answer)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    retrieval_candidate_count: int = Field(default=0, ge=0)
+    retrieved_chunk_ids: list[str] = Field(default_factory=list)
+    tool_call_result_count: int = Field(default=0, ge=0)
+    execution_mode: Literal["native_tool_calling", "deterministic_fallback", "none"] = "none"
+    candidate_output_present: bool = False
+    candidate_sufficient_evidence: bool | None = None
+    citations_before_validation: int = Field(default=0, ge=0)
+    citations_after_validation: int = Field(default=0, ge=0)
+    facts_before_validation: int = Field(default=0, ge=0)
+    facts_after_validation: int = Field(default=0, ge=0)
+    evidence_rejection_codes: list[str] = Field(default_factory=list)
+    reformulation_count: int = Field(default=0, ge=0)
+    abstention_branch: str | None = None
+
+
 class ExecutionMetrics(BaseModel):
     """Operational telemetry collected for each query execution."""
 
@@ -443,6 +463,7 @@ class ExecutionMetrics(BaseModel):
     deterministic_fallback_used: bool = False
     provider_error_category: str | None = None
     tool_records: list[ToolExecutionRecord] = Field(default_factory=list)
+    research_diagnostics: ResearchDiagnostics | None = None
 
 
 class FinalResponse(BaseModel):

@@ -106,3 +106,32 @@ REM Priority 2 (only if quota permits): compare z-ai/glm-5.3:free and google/gem
 REM Priority 3: Local AgentOS for browser Control Plane verification (http://127.0.0.1:7777)
 .venv\Scripts\python.exe app.py --host 127.0.0.1 --port 7777 --local-files-only
 ```
+
+---
+
+## 8. Live E2E Failure Diagnosis & Offline Corrective Pass (Post-`1158ef7`)
+
+### Observed Live E2E Results (Preserved, Not Overwritten)
+- **Full 10-case Nemotron live run:** **`7/10` passed** using `34` HTTP requests (`E01`, `E02`, `E03`, `E04`, `E06`, `E08`, `E09` passed; `E05`, `E07`, `E10` failed).
+- **Targeted 60-second rerun (`E05`, `E10`):** **`0/2` passed** using `10` additional HTTP requests; both returned `insufficient_evidence` despite valid retrieved passages.
+
+### Root Causes Established Offline
+1. **`E05` (hybrid multi-document calculation):**
+   - `ctx.latest_retrieval = res` overwrote earlier retrieval results whenever `ResearchAgent` issued a second search (e.g., separate `baseline.md` and `proposed.md` lookups or a reformulation), causing valid citations/facts from search #1 to fail `not present in current retrieval` validation and preventing `GeneralAgent` + `calculator` from running.
+   - Additionally, numerical `ExtractedFact` entries omitting `quote` fell back to raw full-chunk text rather than inheriting a matching verbatim quote from `candidate_out.citations` for the same `source_chunk`.
+2. **`E10` (non-numerical document paraphrase):**
+   - `if candidate_out.facts: ... elif candidate_out.citations:` skipped validating `candidate_out.citations` whenever the model populated a non-numerical string `ExtractedFact` (permitted by `ExtractedFact.value: float | int | str`), causing `validate_extracted_facts()` to reject the string fact as non-numeric and drop all valid citations into `insufficient_evidence`.
+3. **`E07` (ambiguous comparison routed to `hybrid`):**
+   - Semantic routing error (`RT14`: `"Compare the results and compute the improvement."` routed to `hybrid`). No post-coordinator deterministic underspecification guard checked whether a `hybrid`/`calculation` route specified a metric, operands, or comparison targets.
+
+### Fixes Implemented (No Weakening of Validation)
+- **Merged per-request retrieval pool (`src/workflow.py`):** Accumulated all authorized retrieved chunks across bounded searches in `ctx.retrieved_chunks_by_id` so multi-search hybrid calls preserve chunks from all searches while still validating every citation against live DuckDB and `allowed_document_ids`.
+- **Non-numerical citation preservation (`src/workflow.py`, `src/agents/prompts.py`):** Separated numeric from non-numeric facts before Phase 4 validation so non-numerical string facts never discard valid verbatim citations on `document` queries; numeric facts omitting `quote` inherit matching verbatim citation quotes for the same `source_chunk`.
+- **Safe structured diagnostics (`src/schemas.py`, `src/workflow.py`, `eval/end_to_end_eval.py`):** Added `ResearchDiagnostics` on `ExecutionMetrics` (never exposed in `FinalResponse.answer`, no keys/prompts/raw text).
+- **General deterministic clarification guard (`src/workflow.py`, `src/agents/prompts.py`):** Added `is_underspecified_comparison_or_calculation()` using `RoutingDecision`, metric identities, numeric operands, and comparison qualifiers/targets (zero exact-string rules; `E05` unaffected).
+- **Timeout evidence preservation (`src/workflow.py`):** Kept `REQUEST_TIMEOUT=60` default and preserved already-retrieved trusted evidence in `FinalResponse.retrieved_chunks` and `Evidence:` on synthesis timeout (`status="error"`).
+
+### Remaining Live Verification Required
+- Targeted live rerun of the 3 previously failed cases (`E05`, `E07`, `E10`) with `nvidia/nemotron-3.5-super-vl:free` (max budget: **`15` requests**; `REQUEST_TIMEOUT=60`).
+- Localhost AgentOS browser Control Plane verification (`os.agno.com`).
+

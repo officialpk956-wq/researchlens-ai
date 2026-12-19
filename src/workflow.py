@@ -54,8 +54,11 @@ from src.agents.retriever_agent import (
 from src.calculations import validate_and_execute_grounded_calculation
 from src.config import Settings, get_settings
 from src.evidence import (
+    _parse_decimal,
     assemble_final_response,
     build_verified_evidence_answer,
+    extract_metric_identities,
+    extract_qualifiers,
     validate_citations,
     validate_extracted_facts,
     verify_answer_numerical_grounding,
@@ -66,21 +69,25 @@ from src.rag.store import Store
 from src.schemas import (
     CalculationPlan,
     CalculatorInput,
+    CandidateCitation,
     CandidateResearchOutput,
     DocumentLookupInput,
     DocumentMetadata,
     EvidenceValidationResult,
     ExecutionMetrics,
+    ExtractedFact,
     FinalResponse,
     GeneralAnswerOutput,
     GroundedCalculationResult,
     HybridCalculationDecision,
     QueryRoute,
+    ResearchDiagnostics,
     ResearchHandoff,
     ResearchResult,
     ResponseStatus,
     RetrievalPath,
     RetrievalResult,
+    RetrievedChunk,
     RoutingDecision,
     ToolExecutionRecord,
     ToolName,
@@ -111,6 +118,95 @@ _INVENTORY_LIST_RE = re.compile(
     r"(?:indexed\s+|available\s+)?documents)\s*[.?!]?\s*$",
     re.IGNORECASE,
 )
+
+
+_EXTRA_METRIC_TERMS_RE = re.compile(
+    r"\b(?:epochs?|dropout|weight\s+decay|margin|chunk\s*size|overlap|tokens?|"
+    r"percentage\s+points?|pp|samples?|records?|cost|salary|price|ratio|score)\b",
+    re.IGNORECASE,
+)
+_SPELLED_NUMBERS_RE = re.compile(
+    r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|"
+    r"thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million)\b",
+    re.IGNORECASE,
+)
+_FILENAME_OR_ID_RE = re.compile(
+    r"\b[\w-]+\.(?:md|txt|pdf)\b|\b[A-Z]{2,}[A-Z0-9_-]*_[A-Z0-9_-]+\b|\b[A-Z]{2,}-[A-Z0-9-]+\b"
+)
+
+
+def is_underspecified_comparison_or_calculation(
+    query: str,
+    decision: RoutingDecision,
+) -> tuple[bool, str]:
+    """Deterministically detect underspecified comparison/calculation routes before retrieval.
+
+    Uses structured ``RoutingDecision`` fields plus general metric, operand, and target
+    signals (never exact-string query matching). Returns ``(is_ambiguous, reason)``.
+    """
+    if decision.route not in (QueryRoute.HYBRID, QueryRoute.CALCULATION):
+        return False, ""
+
+    digits = re.findall(r"(?<![A-Za-z_])\d+(?:\.\d+)?", query)
+    spelled = _SPELLED_NUMBERS_RE.findall(query)
+    has_numeric_operands = (len(digits) + len(spelled)) >= 2
+
+    if decision.route == QueryRoute.CALCULATION:
+        if has_numeric_operands or re.search(r"\d\s*[+\-*/^]\s*\d", query):
+            return False, ""
+        return (
+            True,
+            "Please specify the exact numbers or expression you would like me to calculate.",
+        )
+
+    # HYBRID route: requires either an identified metric/quantity or identified targets/scope.
+    has_metric = bool(extract_metric_identities(query)) or bool(
+        _EXTRA_METRIC_TERMS_RE.search(query)
+    )
+    has_scope = bool(decision.document_scope)
+    has_role_or_split = any(bool(qset) for qset in extract_qualifiers(query))
+    has_explicit_target = has_scope or has_role_or_split or bool(_FILENAME_OR_ID_RE.search(query))
+
+    if not has_metric and not has_explicit_target:
+        return (
+            True,
+            "Your comparison or calculation request does not specify which metric, documents, "
+            "or models to compare. Please clarify the target documents and metric.",
+        )
+    return False, ""
+
+
+def _classify_rejection_codes(reasons: list[str]) -> list[str]:
+    """Derive concise machine-readable rejection codes from deterministic validation messages."""
+    codes: list[str] = []
+    for r in reasons:
+        low = r.lower()
+        if "not present in current retrieval" in low:
+            code = "CHUNK_NOT_IN_RETRIEVAL"
+        elif "outside permitted document scope" in low:
+            code = "OUTSIDE_PERMITTED_SCOPE"
+        elif "no longer exists in duckdb" in low or "stored content changed" in low:
+            code = "STALE_CHUNK"
+        elif "not a verbatim substring" in low:
+            code = "NON_VERBATIM_QUOTE"
+        elif "non-numeric value" in low:
+            code = "NON_NUMERIC_FACT"
+        elif "unit mismatch" in low:
+            code = "UNIT_MISMATCH"
+        elif "metric mismatch" in low or "qualifier mismatch" in low:
+            code = "METRIC_OR_QUALIFIER_MISMATCH"
+        elif "ambiguous" in low:
+            code = "AMBIGUOUS_ASSOCIATION"
+        elif "unsupported numerical claim" in low:
+            code = "UNSUPPORTED_ANSWER_NUMBER"
+        elif "no citations provided" in low:
+            code = "NO_CITATIONS"
+        else:
+            code = "EVIDENCE_REJECTED"
+        if code not in codes:
+            codes.append(code)
+    return codes
 
 
 def detect_fast_path(query: str) -> tuple[str, str] | None:
@@ -269,6 +365,9 @@ class RequestContext:
     retrieval_attempts: int = 0
     retrieval_queries_seen: list[str] = field(default_factory=list)
     latest_retrieval: RetrievalResult | None = None
+    retrieved_chunks_by_id: dict[str, RetrievedChunk] = field(default_factory=dict)
+    tool_call_result_count: int = 0
+    research_diagnostics: ResearchDiagnostics | None = None
     calculator_call_count: int = 0
     lookup_call_count: int = 0
     validated_citations: list[ValidatedCitation] = field(default_factory=list)
@@ -573,6 +672,9 @@ def build_workflow(
             )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             ctx.latest_retrieval = res
+            ctx.tool_call_result_count += res.selected_count
+            for ch in res.selected_chunks:
+                ctx.retrieved_chunks_by_id.setdefault(ch.chunk_id, ch)
             ctx.record_tool(
                 ToolExecutionRecord(
                     tool_name="search_documents",
@@ -603,6 +705,66 @@ def build_workflow(
 
         candidate_out: CandidateResearchOutput | None = None
         fallback_used = False
+
+        def _preserve_timeout_evidence() -> None:
+            """Preserve already-retrieved trusted chunks on timeout without claiming answered."""
+            if not ctx.retrieved_chunks_by_id:
+                return
+            merged_chunks = list(ctx.retrieved_chunks_by_id.values())
+            merged_res = (
+                ctx.latest_retrieval.model_copy(
+                    update={
+                        "selected_chunks": merged_chunks,
+                        "selected_count": len(merged_chunks),
+                    }
+                )
+                if ctx.latest_retrieval is not None
+                else None
+            )
+            if merged_res is None:
+                return
+            cands = [
+                CandidateCitation(chunk_id=c.chunk_id, quote=c.text.strip()) for c in merged_chunks
+            ]
+            valid_cits, _ = validate_citations(
+                cands,
+                merged_res,
+                store,
+                allowed_document_ids=ctx.effective_scope,
+            )
+            if valid_cits:
+                ctx.validated_citations = valid_cits
+
+        def _build_diag(
+            *,
+            cand_out: CandidateResearchOutput | None,
+            val: EvidenceValidationResult | None,
+            abstention_branch: str | None,
+        ) -> ResearchDiagnostics:
+            exec_mode: Any = (
+                "deterministic_fallback"
+                if fallback_used
+                else ("native_tool_calling" if ctx.retrieval_attempts > 0 else "none")
+            )
+            return ResearchDiagnostics(
+                retrieval_candidate_count=len(ctx.retrieved_chunks_by_id),
+                retrieved_chunk_ids=list(ctx.retrieved_chunks_by_id),
+                tool_call_result_count=ctx.tool_call_result_count,
+                execution_mode=exec_mode,
+                candidate_output_present=cand_out is not None,
+                candidate_sufficient_evidence=(
+                    cand_out.sufficient_evidence if cand_out is not None else None
+                ),
+                citations_before_validation=len(cand_out.citations) if cand_out is not None else 0,
+                citations_after_validation=len(val.valid_citations) if val is not None else 0,
+                facts_before_validation=len(cand_out.facts) if cand_out is not None else 0,
+                facts_after_validation=len(val.valid_facts) if val is not None else 0,
+                evidence_rejection_codes=(
+                    _classify_rejection_codes(val.rejected_reasons) if val is not None else []
+                ),
+                reformulation_count=max(0, ctx.retrieval_attempts - 1),
+                abstention_branch=abstention_branch,
+            )
 
         try:
             model = _new_tracked_model(ctx)
@@ -636,6 +798,11 @@ def build_workflow(
                 ctx.provider_error = exc
                 ctx.final_status = "error"
                 ctx.final_answer_body = f"Research step failed ({exc.category}): {exc.safe_message}"
+                if exc.category == "timeout":
+                    _preserve_timeout_evidence()
+                ctx.research_diagnostics = _build_diag(
+                    cand_out=None, val=None, abstention_branch="provider_error"
+                )
                 return StepOutput(
                     content=ctx.final_answer_body, success=False, error=exc.safe_message
                 )
@@ -671,19 +838,37 @@ def build_workflow(
                     ctx.final_answer_body = (
                         f"Research fallback failed ({exc.category}): {exc.safe_message}"
                     )
+                    if exc.category == "timeout":
+                        _preserve_timeout_evidence()
+                    ctx.research_diagnostics = _build_diag(
+                        cand_out=None, val=None, abstention_branch="provider_error"
+                    )
                     return StepOutput(
                         content=ctx.final_answer_body, success=False, error=exc.safe_message
                     )
 
-        retrieval = ctx.latest_retrieval or RetrievalResult(
-            query=ctx.query,
-            status="no_candidates",
-            embedding_model=embedding_service.get_model_identity().storage_model_id,
-            is_fixture_backend=embedding_service.get_model_identity().is_fixture,
-        )
+        # Merge all trusted chunks retrieved across bounded searches in this request so a
+        # second search (e.g. separate baseline/proposed lookups) never erases search #1.
+        if ctx.latest_retrieval is not None and ctx.retrieved_chunks_by_id:
+            merged_selected = list(ctx.retrieved_chunks_by_id.values())
+            retrieval = ctx.latest_retrieval.model_copy(
+                update={
+                    "selected_chunks": merged_selected,
+                    "selected_count": len(merged_selected),
+                }
+            )
+        else:
+            retrieval = ctx.latest_retrieval or RetrievalResult(
+                query=ctx.query,
+                status="no_candidates",
+                embedding_model=embedding_service.get_model_identity().storage_model_id,
+                is_fixture_backend=embedding_service.get_model_identity().is_fixture,
+            )
 
         # Phase 4 deterministic validation of candidate citations and extracted numerical facts.
+        abstention_branch: str | None = None
         if candidate_out is None or not retrieval.selected_chunks:
+            abstention_branch = "no_retrieved_chunks"
             validation = EvidenceValidationResult(
                 status="insufficient_evidence",
                 missing_requirements=["No relevant passages were retrieved from authorized docs."],
@@ -699,13 +884,52 @@ def build_workflow(
                 missing_information=validation.missing_requirements,
             )
         else:
-            if candidate_out.facts:
+            # Separate numeric facts (for Phase 4 numerical validation) from non-numeric string
+            # facts so a non-numeric string fact never discards valid verbatim citations.
+            cit_quote_by_chunk: dict[str, str] = {}
+            for cand_cit in candidate_out.citations:
+                cit_quote_by_chunk.setdefault(cand_cit.chunk_id, cand_cit.quote.strip())
+
+            numeric_facts: list[ExtractedFact] = []
+            non_numeric_facts: list[ExtractedFact] = []
+            for fact in candidate_out.facts:
+                if _parse_decimal(fact.value) is not None:
+                    if fact.quote is None and fact.source_chunk in cit_quote_by_chunk:
+                        numeric_facts.append(
+                            fact.model_copy(update={"quote": cit_quote_by_chunk[fact.source_chunk]})
+                        )
+                    else:
+                        numeric_facts.append(fact)
+                else:
+                    non_numeric_facts.append(fact)
+
+            if numeric_facts:
                 validation = validate_extracted_facts(
-                    candidate_out.facts,
+                    numeric_facts,
                     retrieval,
                     store,
                     allowed_document_ids=ctx.effective_scope,
                 )
+                # Preserve any additional valid verbatim citations not already covered by facts.
+                if candidate_out.citations and not is_hybrid:
+                    extra_cits, _ = validate_citations(
+                        candidate_out.citations,
+                        retrieval,
+                        store,
+                        allowed_document_ids=ctx.effective_scope,
+                    )
+                    existing_pairs = {(c.chunk_id, c.quote) for c in validation.valid_citations}
+                    merged_cits = list(validation.valid_citations)
+                    for ec in extra_cits:
+                        if (ec.chunk_id, ec.quote) not in existing_pairs:
+                            merged_cits.append(ec)
+                            existing_pairs.add((ec.chunk_id, ec.quote))
+                    if len(merged_cits) > len(validation.valid_citations):
+                        relabeled = [
+                            c.model_copy(update={"label": f"[C{i}]"})
+                            for i, c in enumerate(merged_cits, start=1)
+                        ]
+                        validation = validation.model_copy(update={"valid_citations": relabeled})
             elif candidate_out.citations:
                 valid_cits, rej = validate_citations(
                     candidate_out.citations,
@@ -720,6 +944,14 @@ def build_workflow(
                     valid_citations=valid_cits,
                     valid_facts=[],
                     rejected_reasons=rej,
+                )
+            elif non_numeric_facts:
+                # Model emitted only non-numeric facts without citations: still reject cleanly.
+                validation = validate_extracted_facts(
+                    non_numeric_facts,
+                    retrieval,
+                    store,
+                    allowed_document_ids=ctx.effective_scope,
                 )
             else:
                 validation = EvidenceValidationResult(
@@ -748,6 +980,12 @@ def build_workflow(
                 )
 
             if not sufficient:
+                if not candidate_out.sufficient_evidence:
+                    abstention_branch = "model_claimed_insufficient"
+                elif numeric_facts and not validation.valid_facts:
+                    abstention_branch = "fact_validation_failed"
+                else:
+                    abstention_branch = "citation_validation_failed"
                 answer_text = "Insufficient verified evidence in the authorized documents."
             elif validation.status == "partial" or not answer_grounded:
                 # Replace unverified/partial draft with strictly trusted verbatim evidence.
@@ -788,6 +1026,11 @@ def build_workflow(
             )
 
         ctx.validated_citations = validation.valid_citations
+        ctx.research_diagnostics = _build_diag(
+            cand_out=candidate_out,
+            val=validation,
+            abstention_branch=abstention_branch,
+        )
         ctx.final_status = (
             "answered" if research_res.sufficient_evidence else "insufficient_evidence"
         )
@@ -829,6 +1072,13 @@ def build_workflow(
             if not prev.research_result.sufficient_evidence or len(valid_facts) < 2:
                 ctx.validated_citations = prev.validation_result.valid_citations
                 ctx.final_status = "insufficient_evidence"
+                if (
+                    ctx.research_diagnostics is not None
+                    and not ctx.research_diagnostics.abstention_branch
+                ):
+                    ctx.research_diagnostics = ctx.research_diagnostics.model_copy(
+                        update={"abstention_branch": "hybrid_insufficient_facts"}
+                    )
                 if len(valid_facts) == 1:
                     f0 = valid_facts[0]
                     missing_hint = (
@@ -882,6 +1132,10 @@ def build_workflow(
             ):
                 ctx.validated_citations = prev.validation_result.valid_citations
                 ctx.final_status = "insufficient_evidence"
+                if ctx.research_diagnostics is not None:
+                    ctx.research_diagnostics = ctx.research_diagnostics.model_copy(
+                        update={"abstention_branch": "hybrid_planner_abstained"}
+                    )
                 # Never leak unverified numbers from model explanation into FinalResponse
                 exp_ok, _ = verify_answer_numerical_grounding(
                     decision.explanation,
@@ -931,6 +1185,10 @@ def build_workflow(
             else:
                 ctx.final_status = "insufficient_evidence"
                 ctx.final_answer_body = grounded.explanation
+                if ctx.research_diagnostics is not None:
+                    ctx.research_diagnostics = ctx.research_diagnostics.model_copy(
+                        update={"abstention_branch": "hybrid_calculation_rejected"}
+                    )
             return StepOutput(content=grounded)
 
         # ---- GENERAL or NATURAL-LANGUAGE CALCULATION ----
@@ -1048,6 +1306,7 @@ def build_workflow(
                 deterministic_fallback_used=ctx.tracker.deterministic_fallback_used,
                 provider_error_category=ctx.tracker.provider_error_category,
                 tool_records=list(ctx.tool_records),
+                research_diagnostics=ctx.research_diagnostics,
             )
 
             status = "error" if ctx.provider_error is not None else ctx.final_status
@@ -1159,6 +1418,22 @@ def build_workflow(
             return clarification_step
 
         ctx.routing_decision = decision
+
+        # 2b. General deterministic clarification guard for underspecified comparisons/calculations
+        is_ambig, ambig_msg = is_underspecified_comparison_or_calculation(ctx.query, decision)
+        if is_ambig:
+            ctx.routing_decision = RoutingDecision(
+                route=QueryRoute.CLARIFICATION,
+                requires_retrieval=False,
+                required_tools=[],
+                document_scope=None,
+                routing_reason=(
+                    f"Deterministic clarification guard: {decision.route.value} route lacked "
+                    "specified metric, operands, or comparison targets."
+                ),
+            )
+            ctx.clarification_message = ambig_msg
+            return clarification_step
 
         # 3. Deterministic document scope policy for retrieval-dependent routes
         if decision.route in (QueryRoute.DOCUMENT, QueryRoute.HYBRID):

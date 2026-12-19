@@ -126,8 +126,9 @@ def run_end_to_end_evaluation(
     model_factory: ModelFactory | None = None,
     sleep_fn: Any | None = None,
     emit_progress: bool = False,
+    case_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Run all 10 end-to-end cases against the production native Agno Workflow."""
+    """Run end-to-end cases against the production native Agno Workflow."""
     base_cfg = settings or get_settings()
     chosen_model = model_id or base_cfg.openrouter_model
     if not is_allowed_free_model(chosen_model):
@@ -136,6 +137,15 @@ def run_end_to_end_evaluation(
 
     raw = json.loads(dataset_path.read_text(encoding="utf-8"))
     dataset_sha256 = hashlib.sha256(dataset_path.read_bytes()).hexdigest()
+    selected_cases = raw["cases"]
+    if case_ids is not None:
+        requested_ids = [cid.strip() for cid in case_ids if cid.strip()]
+        available_ids = {c["id"] for c in raw["cases"]}
+        unknown = [cid for cid in requested_ids if cid not in available_ids]
+        if unknown:
+            raise ValueError(f"Unknown E2E case IDs: {', '.join(unknown)}")
+        requested_set = set(requested_ids)
+        selected_cases = [c for c in raw["cases"] if c["id"] in requested_set]
 
     if model_factory is None:
         try:
@@ -153,7 +163,7 @@ def run_end_to_end_evaluation(
                 "budget": {"max_requests": max_requests, "used_requests": 0},
                 "summary": {
                     "passed": "TBD",
-                    "total": len(raw["cases"]),
+                    "total": len(selected_cases),
                     "http_inference_requests": 0,
                 },
                 "cases": [
@@ -164,7 +174,7 @@ def run_end_to_end_evaluation(
                         "status": "TBD",
                         "passed": "TBD",
                     }
-                    for c in raw["cases"]
+                    for c in selected_cases
                 ],
             }
 
@@ -215,7 +225,7 @@ def run_end_to_end_evaluation(
             workflow = build_workflow(store, embedder, **wf_kwargs)
 
             daily_quota_exhausted = False
-            for case in raw["cases"]:
+            for case in selected_cases:
                 allowed_ids: list[str] | None = None
                 if case.get("allowed_filenames") is not None:
                     allowed_ids = [
@@ -301,6 +311,11 @@ def run_end_to_end_evaluation(
                         "returned_model": m.model_id or None,
                         "provider_error_category": m.provider_error_category,
                         "deterministic_fallback_used": m.deterministic_fallback_used,
+                        "research_diagnostics": (
+                            m.research_diagnostics.model_dump(mode="json")
+                            if m.research_diagnostics is not None
+                            else None
+                        ),
                         "answer_preview": redact_secrets(resp.answer[:500]),
                     }
                 )
@@ -320,8 +335,8 @@ def run_end_to_end_evaluation(
         },
         "summary": {
             "passed": passed,
-            "total": len(raw["cases"]),
-            "rate": round(passed / max(1, len(raw["cases"])), 4),
+            "total": len(selected_cases),
+            "rate": round(passed / max(1, len(selected_cases)), 4),
             "http_inference_requests": budget.used,
         },
         "cases": case_results,
@@ -334,6 +349,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--backend", choices=("bge", "fixture"), default="bge")
     parser.add_argument("--local-files-only", action="store_true", default=None)
     parser.add_argument("--max-requests", type=int, default=45)
+    parser.add_argument(
+        "--case-ids",
+        nargs="+",
+        default=None,
+        help="Optional subset of E2E case IDs to execute (e.g. E05 E07 E10).",
+    )
     parser.add_argument(
         "--output",
         type=Path,
@@ -352,6 +373,7 @@ def main(argv: list[str] | None = None) -> int:
             local_files_only=args.local_files_only,
             max_requests=args.max_requests,
             emit_progress=True,
+            case_ids=args.case_ids,
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
