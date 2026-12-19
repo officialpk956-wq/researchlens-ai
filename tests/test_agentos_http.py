@@ -1,0 +1,455 @@
+"""HTTP-level AgentOS runtime integration tests for ResearchLens AI (Phase 6)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from fastapi.testclient import TestClient
+from sqlalchemy import inspect as sqla_inspect
+
+from app import create_app
+from src.config import Settings
+from src.rag.chunking import DeterministicTestTokenizer
+from src.rag.embeddings import OfflineHashEmbeddingService
+from src.rag.ingest import ingest_file
+from src.rag.store import Store
+from tests.agno_test_helpers import (
+    first_chunk_id,
+    json_response,
+    make_scripted_model_factory,
+    tool_call_response,
+)
+
+
+def _seed_knowledge_db(db_path: Path, docs_dir: Path) -> dict[str, str]:
+    store = Store(db_path, load_embedding_model=False)
+    embedder = OfflineHashEmbeddingService(embedding_dimension=384)
+    tok = DeterministicTestTokenizer()
+    try:
+        files = {
+            "baseline": (
+                "baseline.md",
+                (
+                    "# Baseline\n\n"
+                    "The baseline classifier achieved 80% accuracy on the held-out test set.\n"
+                ),
+            ),
+            "proposed": (
+                "proposed.md",
+                (
+                    "# Proposed\n\n"
+                    "The proposed classifier achieved 90% accuracy on the same held-out test set.\n"
+                ),
+            ),
+            "restricted": (
+                "restricted.md",
+                "# Restricted\n\nConfidential accuracy was 99%.\n",
+            ),
+        }
+        ids: dict[str, str] = {}
+        for key, (name, text) in files.items():
+            p = docs_dir / name
+            p.write_text(text, encoding="utf-8")
+            res = ingest_file(store, p, tokenizer=tok, generate_embeddings=False)
+            assert res.document_id is not None
+            ids[key] = res.document_id
+        store.embed_pending_documents(embedder)
+        ids["baseline_cid"] = first_chunk_id(store, ids["baseline"])
+        ids["proposed_cid"] = first_chunk_id(store, ids["proposed"])
+        return ids
+    finally:
+        store.close()
+
+
+def _parse_workflow_content(payload: dict[str, Any]) -> dict[str, Any]:
+    content = payload["content"]
+    if isinstance(content, str):
+        return json.loads(content)
+    assert isinstance(content, dict)
+    return content
+
+
+def test_agentos_openapi_endpoints_and_workflow_only_exposure(tmp_path: Path) -> None:
+    """Verify real AgentOS OpenAPI endpoints and that raw specialist agents are NOT exposed."""
+    kb_path = tmp_path / "kb.duckdb"
+    os_path = tmp_path / "os.db"
+    runs_log = tmp_path / "runs.jsonl"
+    _seed_knowledge_db(kb_path, tmp_path)
+
+    app, runtime = create_app(
+        knowledge_db_path=kb_path,
+        agno_db_path=os_path,
+        runs_log_path=runs_log,
+        embedding_backend="fixture",
+        model_factory=make_scripted_model_factory([]),
+        enable_tracing=False,
+    )
+    try:
+        paths = set(app.openapi()["paths"].keys())
+        assert "/health" in paths
+        assert "/workflows" in paths
+        assert "/workflows/{workflow_id}/runs" in paths
+        assert "/sessions" in paths
+        assert "/traces" in paths
+
+        with TestClient(app) as client:
+            assert client.get("/health").status_code == 200
+            wfs = client.get("/workflows").json()
+            assert any(w.get("id") == "researchlens-workflow" for w in wfs)
+            # No raw unrestricted specialist agents exposed directly
+            agents = client.get("/agents").json()
+            assert agents == []
+    finally:
+        runtime.close()
+
+
+def test_agentos_http_all_core_routes_sessions_traces_and_jsonl(tmp_path: Path) -> None:
+    """Test Scenarios 1, 2, 3, 4, 5, 8, 10: HTTP execution, sessions, restart, traces & JSONL."""
+    kb_path = tmp_path / "kb.duckdb"
+    os_path = tmp_path / "os.db"
+    runs_log = tmp_path / "runs.jsonl"
+    ids = _seed_knowledge_db(kb_path, tmp_path)
+
+    base_q = "The baseline classifier achieved 80% accuracy on the held-out test set."
+    prop_q = "The proposed classifier achieved 90% accuracy on the same held-out test set."
+
+    scripts = [
+        # Scenario 3: General knowledge
+        [
+            json_response(
+                {
+                    "route": "general",
+                    "requires_retrieval": False,
+                    "required_tools": [],
+                    "document_scope": None,
+                    "routing_reason": "General concept question.",
+                }
+            )
+        ],
+        [json_response({"answer": "Bias is systematic error; variance is sensitivity to data."})],
+        # Scenario 4: Document research
+        [
+            json_response(
+                {
+                    "route": "document",
+                    "requires_retrieval": True,
+                    "required_tools": ["search_documents"],
+                    "document_scope": [ids["baseline"]],
+                    "routing_reason": "Baseline report lookup.",
+                }
+            )
+        ],
+        [
+            tool_call_response("search_documents_tool", {"query": "baseline accuracy", "top_k": 4}),
+            json_response(
+                {
+                    "sufficient_evidence": True,
+                    "answer": "The baseline classifier achieved 80% accuracy [C1].",
+                    "citations": [{"chunk_id": ids["baseline_cid"], "quote": base_q}],
+                    "facts": [],
+                }
+            ),
+        ],
+        # Scenario 5: Hybrid calculation (80% -> 90%)
+        [
+            json_response(
+                {
+                    "route": "hybrid",
+                    "requires_retrieval": True,
+                    "required_tools": ["search_documents", "calculator"],
+                    "document_scope": [ids["baseline"], ids["proposed"]],
+                    "routing_reason": "Requires accuracy retrieval and relative change math.",
+                }
+            )
+        ],
+        [
+            tool_call_response(
+                "search_documents_tool", {"query": "baseline proposed accuracy", "top_k": 4}
+            ),
+            json_response(
+                {
+                    "sufficient_evidence": True,
+                    "answer": "Baseline is 80% and proposed is 90%.",
+                    "citations": [
+                        {"chunk_id": ids["baseline_cid"], "quote": base_q},
+                        {"chunk_id": ids["proposed_cid"], "quote": prop_q},
+                    ],
+                    "facts": [
+                        {
+                            "name": "baseline_accuracy",
+                            "value": 80,
+                            "unit": "%",
+                            "source_chunk": ids["baseline_cid"],
+                            "quote": base_q,
+                            "context": "held-out test set",
+                            "metric_direction": "higher_is_better",
+                        },
+                        {
+                            "name": "proposed_accuracy",
+                            "value": 90,
+                            "unit": "%",
+                            "source_chunk": ids["proposed_cid"],
+                            "quote": prop_q,
+                            "context": "held-out test set",
+                            "metric_direction": "higher_is_better",
+                        },
+                    ],
+                }
+            ),
+        ],
+        [
+            json_response(
+                {
+                    "can_calculate": True,
+                    "operation": "relative_percentage_change",
+                    "operand_names": ["baseline_accuracy", "proposed_accuracy"],
+                    "precision": 4,
+                    "explanation": "Compute relative improvement.",
+                }
+            )
+        ],
+    ]
+
+    app, runtime = create_app(
+        knowledge_db_path=kb_path,
+        agno_db_path=os_path,
+        runs_log_path=runs_log,
+        embedding_backend="fixture",
+        model_factory=make_scripted_model_factory(scripts),
+        allowed_document_ids=[ids["baseline"], ids["proposed"]],
+        enable_tracing=False,
+    )
+
+    with TestClient(app) as client:
+        # 1. Pure arithmetic (Session A, run 1) -> 0 LLM, 0 RAG
+        r1 = client.post(
+            "/workflows/researchlens-workflow/runs",
+            data={"message": "Compute 18 * 24 + 7", "stream": "false", "session_id": "sess-A"},
+        )
+        assert r1.status_code == 200
+        c1 = _parse_workflow_content(r1.json())
+        assert c1["status"] == "answered"
+        assert c1["answer"] == "439"
+        assert c1["execution_metrics"]["llm_call_count"] == 0
+        assert c1["execution_metrics"]["retrieval_count"] == 0
+
+        # 2. Document inventory (Session A, run 2) -> 0 LLM, respects allowed_document_ids
+        r2 = client.post(
+            "/workflows/researchlens-workflow/runs",
+            data={
+                "message": "Which documents are available?",
+                "stream": "false",
+                "session_id": "sess-A",
+            },
+        )
+        assert r2.status_code == 200
+        c2 = _parse_workflow_content(r2.json())
+        assert c2["status"] == "answered"
+        assert "baseline.md" in c2["answer"]
+        assert "proposed.md" in c2["answer"]
+        assert "restricted.md" not in c2["answer"]
+        assert c2["execution_metrics"]["llm_call_count"] == 0
+
+        # 3. General knowledge (Session B, run 1) -> 0 RAG
+        r3 = client.post(
+            "/workflows/researchlens-workflow/runs",
+            data={
+                "message": "Explain bias vs variance.",
+                "stream": "false",
+                "session_id": "sess-B",
+            },
+        )
+        assert r3.status_code == 200
+        c3 = _parse_workflow_content(r3.json())
+        assert c3["route"] == "general"
+        assert c3["rag_used"] is False
+        assert c3["execution_metrics"]["retrieval_count"] == 0
+
+        # 4. Document research (Session B, run 2) -> visible Evidence
+        r4 = client.post(
+            "/workflows/researchlens-workflow/runs",
+            data={
+                "message": "What accuracy did the baseline classifier achieve?",
+                "stream": "false",
+                "session_id": "sess-B",
+            },
+        )
+        assert r4.status_code == 200
+        c4 = _parse_workflow_content(r4.json())
+        assert c4["route"] == "document"
+        assert c4["rag_used"] is True
+        assert "80%" in c4["answer"]
+        assert "Evidence:" in c4["answer"]
+
+        # 5. Hybrid calculation (Session B, run 3) -> 12.5%, 10 percentage points
+        r5 = client.post(
+            "/workflows/researchlens-workflow/runs",
+            data={
+                "message": "Calculate relative accuracy improvement between baseline and proposed.",
+                "stream": "false",
+                "session_id": "sess-B",
+            },
+        )
+        assert r5.status_code == 200
+        c5 = _parse_workflow_content(r5.json())
+        assert c5["route"] == "hybrid"
+        assert c5["status"] == "answered"
+        assert c5["agents_used"] == ["ResearchAgent", "GeneralAgent"]
+        assert "12.5 %" in c5["answer"]
+        assert "10 percentage points" in c5["answer"]
+        assert "Evidence:" in c5["answer"]
+
+        # Verify independent sessions & traces live
+        sess_resp = client.get("/sessions", params={"type": "workflow"}).json()
+        sess_ids = {s["session_id"] for s in sess_resp["data"]}
+        assert {"sess-A", "sess-B"}.issubset(sess_ids)
+
+        traces_resp = client.get("/traces")
+        assert traces_resp.status_code == 200
+        assert "data" in traces_resp.json()
+
+    # Lifespan closed runtime cleanly; verify JSONL has exactly 5 sanitized records
+    lines = [json.loads(line) for line in runs_log.read_text(encoding="utf-8").splitlines() if line]
+    assert len(lines) == 5
+    for rec in lines:
+        assert "run_id" in rec and "route" in rec and "llm_call_count" in rec
+        # No raw query or raw document text logged
+        assert "query" not in rec
+        assert "held-out test set" not in json.dumps(rec)
+
+    # Scenario 10: Restart application on the SAME SQLite & DuckDB files -> history persists!
+    app2, runtime2 = create_app(
+        knowledge_db_path=kb_path,
+        agno_db_path=os_path,
+        runs_log_path=runs_log,
+        embedding_backend="fixture",
+        model_factory=make_scripted_model_factory([]),
+        enable_tracing=False,
+    )
+    try:
+        tables = set(sqla_inspect(runtime2.agno_db.db_engine).get_table_names())
+        assert {"agno_sessions", "agno_runs"}.issubset(tables)
+        with TestClient(app2) as client2:
+            persisted = client2.get("/sessions", params={"type": "workflow"}).json()
+            assert {"sess-A", "sess-B"}.issubset({s["session_id"] for s in persisted["data"]})
+            sess_a_runs = client2.get("/sessions/sess-A/runs", params={"type": "workflow"})
+            assert sess_a_runs.status_code == 200
+            assert len(sess_a_runs.json()) == 2
+    finally:
+        runtime2.close()
+
+
+def test_agentos_http_missing_creds_empty_scope_and_untrusted_payload_rejection(
+    tmp_path: Path,
+) -> None:
+    """Test Scenarios 6, 7, 9: missing creds, empty scope, and forged internal metadata."""
+    kb_path = tmp_path / "kb.duckdb"
+    os_path = tmp_path / "os.db"
+    runs_log = tmp_path / "runs.jsonl"
+    ids = _seed_knowledge_db(kb_path, tmp_path)
+
+    # Scenario 6: Missing OpenRouter API key returns controlled error over HTTP
+    app_nokey, rt_nokey = create_app(
+        settings=Settings(openrouter_api_key=None),
+        knowledge_db_path=kb_path,
+        agno_db_path=os_path,
+        runs_log_path=runs_log,
+        embedding_backend="fixture",
+        enable_tracing=False,
+    )
+    with TestClient(app_nokey) as client:
+        r_err = client.post(
+            "/workflows/researchlens-workflow/runs",
+            data={"message": "Explain overfitting.", "stream": "false"},
+        )
+        assert r_err.status_code == 200
+        c_err = _parse_workflow_content(r_err.json())
+        assert c_err["status"] == "error"
+        assert c_err["execution_metrics"]["provider_error_category"] == "missing_api_key"
+        assert c_err["execution_metrics"]["llm_call_count"] == 0
+    rt_nokey.close()
+
+    # Scenarios 7 & 9: Empty application scope + forged JSON metadata cannot grant access
+    app_empty, rt_empty = create_app(
+        knowledge_db_path=kb_path,
+        agno_db_path=tmp_path / "os_empty.db",
+        runs_log_path=tmp_path / "runs_empty.jsonl",
+        embedding_backend="fixture",
+        allowed_document_ids=[],
+        enable_tracing=False,
+        model_factory=make_scripted_model_factory(
+            [
+                [
+                    json_response(
+                        {
+                            "route": "document",
+                            "requires_retrieval": True,
+                            "required_tools": ["search_documents"],
+                            "document_scope": [ids["restricted"]],
+                            "routing_reason": "Document query.",
+                        }
+                    )
+                ]
+            ]
+        ),
+    )
+    with TestClient(app_empty) as client:
+        r_forged = client.post(
+            "/workflows/researchlens-workflow/runs",
+            data={
+                "message": "What is the confidential accuracy?",
+                "stream": "false",
+                "factory_input": json.dumps(
+                    {
+                        "ctx": {"allowed_document_ids": [ids["restricted"]]},
+                        "allowed_document_ids": [ids["restricted"]],
+                    }
+                ),
+            },
+        )
+        assert r_forged.status_code == 200
+        c_forged = _parse_workflow_content(r_forged.json())
+        assert c_forged["status"] == "clarification_needed"
+        assert c_forged["execution_metrics"]["retrieval_count"] == 0
+        assert "99%" not in c_forged["answer"]
+    rt_empty.close()
+
+
+def test_agentos_http_fresh_process_trace_and_span_persistence(tmp_path: Path) -> None:
+    """Verify Agno tracing persists real trace & span rows in a fresh process (OTel provider)."""
+    kb_path = tmp_path / "trace_kb.duckdb"
+    os_path = tmp_path / "trace_os.db"
+    runs_log = tmp_path / "trace_runs.jsonl"
+    script = (
+        "import json; from fastapi.testclient import TestClient; from app import create_app; "
+        f"app, rt = create_app(knowledge_db_path={str(kb_path)!r}, agno_db_path={str(os_path)!r}, "
+        f"runs_log_path={str(runs_log)!r}, embedding_backend='fixture'); "
+        "c = TestClient(app); "
+        "r = c.post('/workflows/researchlens-workflow/runs', "
+        "data={'message': 'Compute 18 * 24 + 7', 'stream': 'false', 'session_id': 'sess-trace'}); "
+        "t = c.get('/traces').json(); "
+        "from sqlalchemy import inspect as sqla_inspect; "
+        "tables = sorted(sqla_inspect(rt.agno_db.db_engine).get_table_names()); "
+        "rt.close(); "
+        "print(json.dumps({'status': r.status_code, 'trace_count': len(t['data']), "
+        "'spans': t['data'][0]['total_spans'] if t['data'] else 0, 'tables': tables}))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    # Extract the final JSON line from stdout
+    json_line = [ln for ln in proc.stdout.splitlines() if ln.strip().startswith("{")][-1]
+    result = json.loads(json_line)
+    assert result["status"] == 200
+    assert result["trace_count"] >= 1
+    assert result["spans"] >= 1
+    assert {"agno_sessions", "agno_runs", "agno_traces", "agno_spans"}.issubset(
+        set(result["tables"])
+    )

@@ -24,7 +24,9 @@ import re
 import time
 import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from agno.models.base import Model
@@ -57,6 +59,7 @@ from src.evidence import (
     validate_extracted_facts,
     verify_answer_numerical_grounding,
 )
+from src.observability import record_run_metrics
 from src.rag.embeddings import EmbeddingService
 from src.rag.store import Store
 from src.schemas import (
@@ -250,6 +253,7 @@ class RequestContext:
     allowed_document_ids: list[str] | None
     started_monotonic: float
     deadline_monotonic: float
+    session_id: str | None = None
     tracker: ModelCallTracker = field(default_factory=ModelCallTracker)
     routing_decision: RoutingDecision | None = None
     effective_scope: list[str] | None = None
@@ -283,14 +287,56 @@ class RequestContext:
             self.tools_used.append(record.tool_name)
 
 
-def _get_ctx(step_input: StepInput) -> RequestContext:
-    additional = step_input.additional_data or {}
-    ctx = additional.get("ctx")
-    if not isinstance(ctx, RequestContext):
-        raise RuntimeError(
-            "Workflow executed without an isolated RequestContext in additional_data"
-        )
-    return ctx
+# Server-side per-request context (never serialized into Agno SQLite or trusted from HTTP).
+_ACTIVE_REQUEST_CTX: ContextVar[RequestContext | None] = ContextVar(
+    "researchlens_active_request_ctx",
+    default=None,
+)
+
+
+def _create_server_request_context(
+    step_input: StepInput,
+    *,
+    default_allowed_document_ids: list[str] | None,
+    timeout_seconds: float,
+) -> RequestContext:
+    """Create a fresh, server-owned RequestContext for direct AgentOS HTTP requests.
+
+    Intentionally ignores any user-supplied ``additional_data`` fields (such as forged
+    ``ctx``, ``allowed_document_ids``, ``validated_citations``, or counters).
+    """
+    wf_session = getattr(step_input, "workflow_session", None)
+    sess_id = getattr(wf_session, "session_id", None) if wf_session is not None else None
+    now = time.perf_counter()
+    now_mono = time.monotonic()
+    return RequestContext(
+        run_id=f"run-{uuid.uuid4().hex[:12]}",
+        query=step_input.get_input_as_string().strip(),
+        allowed_document_ids=(
+            list(default_allowed_document_ids) if default_allowed_document_ids is not None else None
+        ),
+        started_monotonic=now,
+        deadline_monotonic=now_mono + max(0.1, float(timeout_seconds)),
+        session_id=str(sess_id) if sess_id else None,
+    )
+
+
+def _get_ctx(
+    step_input: StepInput,
+    *,
+    default_allowed_document_ids: list[str] | None = None,
+    timeout_seconds: float = 60.0,
+) -> RequestContext:
+    ctx = _ACTIVE_REQUEST_CTX.get()
+    if isinstance(ctx, RequestContext):
+        return ctx
+    fresh = _create_server_request_context(
+        step_input,
+        default_allowed_document_ids=default_allowed_document_ids,
+        timeout_seconds=timeout_seconds,
+    )
+    _ACTIVE_REQUEST_CTX.set(fresh)
+    return fresh
 
 
 def build_workflow(
@@ -302,9 +348,18 @@ def build_workflow(
     db: Any | None = None,
     max_transient_retries: int = 2,
     sleep_fn: Callable[[float], None] = time.sleep,
+    default_allowed_document_ids: list[str] | None = None,
+    runs_log_path: Path | None = None,
 ) -> Workflow:
     """Build the authoritative native Agno Workflow for ResearchLens AI."""
     cfg = settings or store.settings or get_settings()
+
+    def _ctx(step_input: StepInput) -> RequestContext:
+        return _get_ctx(
+            step_input,
+            default_allowed_document_ids=default_allowed_document_ids,
+            timeout_seconds=float(cfg.request_timeout),
+        )
 
     def _new_tracked_model(ctx: RequestContext) -> Model:
         model = model_factory() if model_factory is not None else create_openrouter_model(cfg)
@@ -314,7 +369,7 @@ def build_workflow(
     # STEP 1: Fast-path Calculator Step (0 LLM calls, 0 retrieval calls)
     # ------------------------------------------------------------------
     def calculator_executor(step_input: StepInput) -> StepOutput:
-        ctx = _get_ctx(step_input)
+        ctx = _ctx(step_input)
         ctx.steps_executed.append("calculator_step")
         ctx.record_agent("CalculatorTool")
         expr = ctx.fast_path_arg or ctx.query
@@ -364,7 +419,7 @@ def build_workflow(
     # STEP 2: Document Lookup Step (0 LLM calls, 0 retrieval, scope-safe)
     # ------------------------------------------------------------------
     def doc_lookup_executor(step_input: StepInput) -> StepOutput:
-        ctx = _get_ctx(step_input)
+        ctx = _ctx(step_input)
         ctx.steps_executed.append("doc_lookup_step")
         ctx.record_agent("DocumentLookupTool")
         op = (
@@ -440,7 +495,7 @@ def build_workflow(
     # STEP 3: Clarification Step (deterministic, 0 retrieval, 0 tools)
     # ------------------------------------------------------------------
     def clarification_executor(step_input: StepInput) -> StepOutput:
-        ctx = _get_ctx(step_input)
+        ctx = _ctx(step_input)
         ctx.steps_executed.append("clarification_step")
         ctx.record_agent("CoordinatorAgent")
         ctx.final_status = "clarification_needed"
@@ -454,7 +509,7 @@ def build_workflow(
     # STEP 4: Research Step (Agno ResearchAgent + search_documents + Phase 4 validation)
     # ------------------------------------------------------------------
     def research_executor(step_input: StepInput) -> StepOutput:
-        ctx = _get_ctx(step_input)
+        ctx = _ctx(step_input)
         ctx.steps_executed.append("research_step")
         ctx.record_agent("ResearchAgent")
         ctx.rag_used = True
@@ -746,7 +801,7 @@ def build_workflow(
     # STEP 5: General Step (General / Calculation / Hybrid Stage 2)
     # ------------------------------------------------------------------
     def general_executor(step_input: StepInput) -> StepOutput:
-        ctx = _get_ctx(step_input)
+        ctx = _ctx(step_input)
         ctx.steps_executed.append("general_step")
         route = ctx.routing_decision.route if ctx.routing_decision else QueryRoute.GENERAL
 
@@ -954,48 +1009,56 @@ def build_workflow(
     # STEP 6: Shared Deterministic Finalize & Response Assembly Step
     # ------------------------------------------------------------------
     def finalize_executor(step_input: StepInput) -> StepOutput:
-        ctx = _get_ctx(step_input)
-        ctx.steps_executed.append("finalize_step")
-        elapsed_ms = (time.perf_counter() - ctx.started_monotonic) * 1000.0
-        route = ctx.routing_decision.route if ctx.routing_decision else QueryRoute.CLARIFICATION
-        agents_used = ctx.agents_used or ["CoordinatorAgent"]
-        agent_label = " -> ".join(agents_used)
-        retrieval_path: RetrievalPath = "vector" if ctx.retrieval_attempts > 0 else "none"
+        ctx = _ctx(step_input)
+        try:
+            ctx.steps_executed.append("finalize_step")
+            elapsed_ms = (time.perf_counter() - ctx.started_monotonic) * 1000.0
+            route = ctx.routing_decision.route if ctx.routing_decision else QueryRoute.CLARIFICATION
+            agents_used = ctx.agents_used or ["CoordinatorAgent"]
+            agent_label = " -> ".join(agents_used)
+            retrieval_path: RetrievalPath = "vector" if ctx.retrieval_attempts > 0 else "none"
 
-        metrics = ExecutionMetrics(
-            run_id=ctx.run_id,
-            route=route.value,
-            steps_executed=list(ctx.steps_executed),
-            llm_call_count=ctx.tracker.llm_call_count,
-            retrieval_count=ctx.retrieval_attempts,
-            calculator_call_count=ctx.calculator_call_count,
-            lookup_call_count=ctx.lookup_call_count,
-            repair_count=ctx.tracker.repair_count,
-            provider_retry_count=ctx.tracker.provider_retry_count,
-            latency_ms=round(elapsed_ms, 2),
-            requested_model=ctx.tracker.requested_model,
-            model_id=ctx.tracker.reported_model,
-            retrieval_path=retrieval_path,
-            native_tool_calling_used=ctx.tracker.native_tool_calling_used,
-            deterministic_fallback_used=ctx.tracker.deterministic_fallback_used,
-            provider_error_category=ctx.tracker.provider_error_category,
-            tool_records=list(ctx.tool_records),
-        )
+            metrics = ExecutionMetrics(
+                run_id=ctx.run_id,
+                route=route.value,
+                steps_executed=list(ctx.steps_executed),
+                llm_call_count=ctx.tracker.llm_call_count,
+                retrieval_count=ctx.retrieval_attempts,
+                calculator_call_count=ctx.calculator_call_count,
+                lookup_call_count=ctx.lookup_call_count,
+                repair_count=ctx.tracker.repair_count,
+                provider_retry_count=ctx.tracker.provider_retry_count,
+                latency_ms=round(elapsed_ms, 2),
+                requested_model=ctx.tracker.requested_model,
+                model_id=ctx.tracker.reported_model,
+                retrieval_path=retrieval_path,
+                native_tool_calling_used=ctx.tracker.native_tool_calling_used,
+                deterministic_fallback_used=ctx.tracker.deterministic_fallback_used,
+                provider_error_category=ctx.tracker.provider_error_category,
+                tool_records=list(ctx.tool_records),
+            )
 
-        final_resp = assemble_final_response(
-            query=ctx.query,
-            route=route,
-            agent=agent_label,
-            agents_used=agents_used,
-            answer_body=ctx.final_answer_body or "Unable to produce a response.",
-            tools_used=list(ctx.tools_used),
-            execution_metrics=metrics,
-            rag_used=ctx.rag_used,
-            citations=ctx.validated_citations if ctx.rag_used else [],
-            calculation=ctx.grounded_calculation,
-            status=ctx.final_status,
-        )
-        return StepOutput(content=final_resp)
+            status = "error" if ctx.provider_error is not None else ctx.final_status
+            final_resp = assemble_final_response(
+                query=ctx.query,
+                route=route,
+                agent=agent_label,
+                agents_used=agents_used,
+                answer_body=ctx.final_answer_body or "Unable to produce a response.",
+                tools_used=list(ctx.tools_used),
+                execution_metrics=metrics,
+                rag_used=ctx.rag_used,
+                citations=ctx.validated_citations if ctx.rag_used else [],
+                calculation=ctx.grounded_calculation,
+                status=status,
+            )
+            if runs_log_path is not None:
+                record_run_metrics(final_resp, session_id=ctx.session_id, log_path=runs_log_path)
+            return StepOutput(content=final_resp)
+        finally:
+            # Always clear active context after finalize_step so direct AgentOS HTTP calls
+            # never leak state across sequential requests on the same worker thread.
+            _ACTIVE_REQUEST_CTX.set(None)
 
     # Register native Agno Steps (max_retries=0 so step retries never multiply provider calls)
     calc_step = Step(name="calculator_step", executor=calculator_executor, max_retries=0)
@@ -1011,7 +1074,7 @@ def build_workflow(
     # NATIVE AGNO ROUTER SELECTOR
     # ------------------------------------------------------------------
     def router_selector(step_input: StepInput) -> Step | list[Step]:
-        ctx = _get_ctx(step_input)
+        ctx = _ctx(step_input)
 
         # 1. Deterministic fast paths (0 LLM calls, 0 retrieval calls)
         fast = detect_fast_path(ctx.query)
@@ -1156,27 +1219,31 @@ def run_query(
     )
     now = time.perf_counter()
     now_mono = time.monotonic()
+    eff_run_id = run_id or f"run-{uuid.uuid4().hex[:12]}"
+    eff_session_id = session_id or f"sess-{eff_run_id}"
     ctx = RequestContext(
-        run_id=run_id or f"run-{uuid.uuid4().hex[:12]}",
+        run_id=eff_run_id,
         query=query.strip(),
         allowed_document_ids=(
             list(allowed_document_ids) if allowed_document_ids is not None else None
         ),
         started_monotonic=now,
         deadline_monotonic=now_mono + max(0.1, timeout_s),
+        session_id=eff_session_id,
     )
 
-    run_output = workflow.run(
-        input=ctx.query,
-        additional_data={"ctx": ctx},
-        session_id=session_id or f"sess-{ctx.run_id}",
-        run_id=ctx.run_id,
-    )
+    token = _ACTIVE_REQUEST_CTX.set(ctx)
+    try:
+        run_output = workflow.run(
+            input=ctx.query,
+            session_id=eff_session_id,
+            run_id=eff_run_id,
+        )
+    finally:
+        _ACTIVE_REQUEST_CTX.reset(token)
+
     content = getattr(run_output, "content", None)
     if isinstance(content, FinalResponse):
-        # Preserve provider error status if router_selector caught a provider failure
-        if ctx.provider_error is not None and content.status != "error":
-            return content.model_copy(update={"status": "error"})
         return content
 
     raise RuntimeError(f"Workflow did not produce a FinalResponse (got {type(content).__name__})")

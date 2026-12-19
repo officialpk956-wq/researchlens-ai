@@ -11,6 +11,7 @@
 *.db-wal
 *.db-shm
 tmp/
+runtime/
 
 # Python caches and environments
 __pycache__/

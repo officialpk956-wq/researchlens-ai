@@ -12,9 +12,18 @@ Use Python 3.11+, authenticated google-colab-cli and a Colab session named agno-
 
 The first command after cd tests the payload locally. The second uses colab exec -s agno-rag -f on a temporary base64 script, verifies SHA-256 after each write, installs requirements and runs colab_runner.py in a fresh Python process. It overwrites matching project paths under /content, leaves unrelated files alone and excludes local keys, caches and database files. Only put shareable material under data/sample_docs. Review the manifest in sync_colab.py if adding files elsewhere. Use a clean session for the four-file fixture. Large PDFs may exceed CLI request limits.
 
-For local use with dependencies installed and the key in the environment:
+For local use with the project virtual environment (`.venv`):
 
-    python -m pip install -r requirements.txt
+    .venv\Scripts\python.exe cli.py doctor
+    .venv\Scripts\python.exe cli.py ingest data/sample_docs --local-files-only
+    .venv\Scripts\python.exe cli.py documents
+    .venv\Scripts\python.exe cli.py ask "Compute 18 * 24 + 7"
+    .venv\Scripts\python.exe cli.py ask "Compute 18 * 24 + 7" --json
+    .venv\Scripts\python.exe cli.py evaluate offline
+    .venv\Scripts\python.exe cli.py serve --host 127.0.0.1 --port 7777 --local-files-only
+
+For live Colab execution:
+
     python colab_runner.py --ask "What does DuckDB store in our notes?"
     python colab_runner.py
 
