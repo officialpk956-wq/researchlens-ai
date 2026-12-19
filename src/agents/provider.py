@@ -37,6 +37,7 @@ ProviderErrorCategory = Literal[
     "access_restricted",
     "rate_limited",
     "provider_server_error",
+    "connection_error",
     "timeout",
     "model_unavailable",
     "unsupported_tool_calling",
@@ -58,6 +59,7 @@ _NON_RETRYABLE_CATEGORIES: set[str] = {
 _TRANSIENT_CATEGORIES: set[str] = {
     "rate_limited",
     "provider_server_error",
+    "connection_error",
     "timeout",
 }
 
@@ -116,6 +118,22 @@ def classify_provider_exception(exc: Exception) -> ProviderExecutionError:
         return ProviderExecutionError("budget_exhausted", msg)
     if isinstance(exc, TimeoutError) or "timeout" in low or "timed out" in low:
         return ProviderExecutionError("timeout", f"Provider request timed out: {msg}")
+    if any(
+        tok in low
+        for tok in (
+            "connection error",
+            "connecterror",
+            "proxyerror",
+            "socks",
+            "remoteprotocolerror",
+            "connection reset",
+            "connection aborted",
+            "network is unreachable",
+            "name or service not known",
+            "getaddrinfo failed",
+        )
+    ):
+        return ProviderExecutionError("connection_error", f"Provider connectivity error: {msg}")
     if status_code == 401 or "401" in low or "unauthorized" in low or "invalid api key" in low:
         return ProviderExecutionError(
             "authentication_error",

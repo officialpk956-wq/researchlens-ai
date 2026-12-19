@@ -24,6 +24,9 @@ dev = [
     "pytest>=8,<10",
     "ruff>=0.8,<1",
 ]
+socks = [
+    "httpx[socks]>=0.27,<1",
+]
 
 [tool.setuptools.packages.find]
 where = ["."]

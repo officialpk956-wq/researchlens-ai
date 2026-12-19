@@ -1,0 +1,114 @@
+{
+  "execution_status": "blocked_missing_api_key",
+  "blocker": "Missing OPENROUTER_API_KEY in environment, .env file, or Google Colab Secrets. Offline workflows do not require a key, but live LLM inference does.",
+  "evaluated_commit": "64c0b59",
+  "environment": {
+    "python": "3.11.9",
+    "agno": "3.3.4",
+    "duckdb": "1.5.6",
+    "openai": "2.54.0",
+    "httpx": "0.29.0",
+    "pydantic": "2.14.4",
+    "sentence-transformers": "5.7.0"
+  },
+  "dataset_version": "phase7b-model-selection-v1",
+  "dataset_sha256": "7887028324bd47916660b5e2370de4883a1913e24caca498a7727e0367ad0d5f",
+  "selection_criteria": {
+    "declared_before_live_runs": true,
+    "priority_order": [
+      "routing_accuracy_on_classifier_queries",
+      "first_attempt_schema_valid_rate_and_post_repair_success",
+      "tool_call_success_rate",
+      "availability_and_error_rate",
+      "median_latency_ms"
+    ],
+    "notes": "Explicit :free models are preferred over openrouter/free when reliability is comparable because explicit IDs are reproducible across runs."
+  },
+  "budget": {
+    "max_requests": 140,
+    "per_candidate_cap": 35,
+    "used_requests": 0
+  },
+  "fast_path_evaluation": {
+    "passed": 3,
+    "total": 3,
+    "rate": 1.0,
+    "llm_calls": 0,
+    "results": [
+      {
+        "id": "FP01",
+        "query": "Compute 18 * 24 + 7",
+        "expected_fast_path": "arithmetic",
+        "actual_fast_path": "arithmetic",
+        "passed": true,
+        "llm_calls": 0
+      },
+      {
+        "id": "FP02",
+        "query": "How many documents are indexed?",
+        "expected_fast_path": "inventory",
+        "actual_fast_path": "inventory",
+        "passed": true,
+        "llm_calls": 0
+      },
+      {
+        "id": "FP03",
+        "query": "Which documents are available?",
+        "expected_fast_path": "inventory",
+        "actual_fast_path": "inventory",
+        "passed": true,
+        "llm_calls": 0
+      }
+    ]
+  },
+  "candidates": [
+    {
+      "model_id": "nvidia/nemotron-3.5-super-vl:free",
+      "kind": "explicit_free",
+      "availability": "blocked_missing_api_key",
+      "routing_accuracy": "TBD",
+      "first_attempt_schema_valid": "TBD",
+      "post_repair_schema_valid": "TBD",
+      "tool_call_success": "TBD",
+      "median_latency_ms": "TBD",
+      "http_inference_requests": 0
+    },
+    {
+      "model_id": "z-ai/glm-5.3:free",
+      "kind": "explicit_free",
+      "availability": "blocked_missing_api_key",
+      "routing_accuracy": "TBD",
+      "first_attempt_schema_valid": "TBD",
+      "post_repair_schema_valid": "TBD",
+      "tool_call_success": "TBD",
+      "median_latency_ms": "TBD",
+      "http_inference_requests": 0
+    },
+    {
+      "model_id": "google/gemma-4-31b-it:free",
+      "kind": "explicit_free",
+      "availability": "blocked_missing_api_key",
+      "routing_accuracy": "TBD",
+      "first_attempt_schema_valid": "TBD",
+      "post_repair_schema_valid": "TBD",
+      "tool_call_success": "TBD",
+      "median_latency_ms": "TBD",
+      "http_inference_requests": 0
+    },
+    {
+      "model_id": "openrouter/free",
+      "kind": "dynamic_router",
+      "availability": "blocked_missing_api_key",
+      "routing_accuracy": "TBD",
+      "first_attempt_schema_valid": "TBD",
+      "post_repair_schema_valid": "TBD",
+      "tool_call_success": "TBD",
+      "median_latency_ms": "TBD",
+      "http_inference_requests": 0
+    }
+  ],
+  "selection_decision": {
+    "selected_model": null,
+    "reason": "Blocked: OPENROUTER_API_KEY is not configured."
+  }
+}

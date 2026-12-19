@@ -137,6 +137,19 @@ def _make_live_factory(
     return _factory
 
 
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    """Atomically persist a JSON report so interruptions preserve completed candidates."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp_path.replace(path)
+
+
+def _progress(msg: str) -> None:
+    """Emit concise sanitized progress on stderr without polluting JSON stdout."""
+    print(f"[model_selection] {redact_secrets(msg)}", file=sys.stderr, flush=True)
+
+
 def _evaluate_candidate(
     *,
     candidate: dict[str, Any],
@@ -150,6 +163,7 @@ def _evaluate_candidate(
     max_repair_attempts: int = 1,
     max_transient_retries: int = 1,
     sleep_fn: Callable[[float], None] = time.sleep,
+    emit_progress: bool = False,
 ) -> dict[str, Any]:
     model_id = str(candidate["id"])
     if not is_allowed_free_model(model_id):
@@ -183,6 +197,11 @@ def _evaluate_candidate(
         return tracked
 
     # 1. Classifier-eligible routing queries (15 queries across all 6 routes)
+    if emit_progress:
+        _progress(
+            f"START candidate={model_id} (cap={cand_budget.max_requests}, "
+            f"total_remaining={total_budget.remaining})"
+        )
     for item in routing_queries:
         if aborted_reason is not None or total_budget.exhausted or cand_budget.exhausted:
             reason = aborted_reason or "budget_exhausted"
@@ -248,6 +267,12 @@ def _evaluate_candidate(
                     "returned_model": tracker.reported_model or None,
                 }
             )
+            if emit_progress:
+                _progress(
+                    f"  {model_id} {item['id']}: route={decision.route.value} "
+                    f"ok={route_ok} calls={tracker.llm_call_count} "
+                    f"cand_used={cand_budget.used}/{cand_budget.max_requests}"
+                )
         except ProviderExecutionError as exc:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             total_http_requests += tracker.llm_call_count
@@ -272,6 +297,12 @@ def _evaluate_candidate(
                     "returned_model": tracker.reported_model or None,
                 }
             )
+            if emit_progress:
+                _progress(
+                    f"  {model_id} {item['id']}: ERROR={exc.category} "
+                    f"calls={tracker.llm_call_count} "
+                    f"cand_used={cand_budget.used}/{cand_budget.max_requests}"
+                )
 
     # 2. Shared tool-calling probes (calculator + search_documents)
     for probe in tool_probes:
@@ -403,6 +434,11 @@ def _evaluate_candidate(
                     "returned_model": tracker.reported_model or None,
                 }
             )
+            if emit_progress:
+                _progress(
+                    f"  {model_id} {probe['id']}: tool_ok={ok} calls={tracker.llm_call_count} "
+                    f"cand_used={cand_budget.used}/{cand_budget.max_requests}"
+                )
         except ProviderExecutionError as exc:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             total_http_requests += tracker.llm_call_count
@@ -425,6 +461,12 @@ def _evaluate_candidate(
                     "returned_model": tracker.reported_model or None,
                 }
             )
+            if emit_progress:
+                _progress(
+                    f"  {model_id} {probe['id']}: ERROR={exc.category} "
+                    f"calls={tracker.llm_call_count} "
+                    f"cand_used={cand_budget.used}/{cand_budget.max_requests}"
+                )
 
     n_rt = len(routing_queries)
     n_tp = len(tool_probes)
@@ -523,6 +565,8 @@ def run_model_selection(
     settings: Settings | None = None,
     model_factory_for_id: ModelFactoryForId | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    checkpoint_path: Path | None = None,
+    emit_progress: bool = False,
 ) -> dict[str, Any]:
     """Execute bounded model-selection evaluation and return a structured report."""
     cfg = settings or get_settings()
@@ -622,7 +666,7 @@ def run_model_selection(
             store.embed_pending_documents(embedder)
 
             cand_reports: list[dict[str, Any]] = []
-            for cand in candidates:
+            for idx, cand in enumerate(candidates, start=1):
                 cand_reports.append(
                     _evaluate_candidate(
                         candidate=cand,
@@ -638,8 +682,41 @@ def run_model_selection(
                             raw["budget_derivation"]["max_transient_retries"]
                         ),
                         sleep_fn=sleep_fn,
+                        emit_progress=emit_progress,
                     )
                 )
+                if emit_progress:
+                    c_done = cand_reports[-1]
+                    rt = c_done["routing_accuracy"]
+                    tp = c_done["tool_call_success"]
+                    _progress(
+                        f"DONE {idx}/{len(candidates)} {c_done['model_id']}: "
+                        f"route={rt['numerator']}/{rt['denominator']} "
+                        f"tools={tp['numerator']}/{tp['denominator']} "
+                        f"http={c_done['http_inference_requests']} "
+                        f"total_used={total_budget.used}/{max_requests}"
+                    )
+                if checkpoint_path is not None:
+                    partial_report = {
+                        "execution_status": (
+                            "in_progress" if idx < len(candidates) else "completed"
+                        ),
+                        "evaluated_commit": _git_commit(),
+                        "environment": _env_info(),
+                        "dataset_version": raw["dataset_version"],
+                        "dataset_sha256": dataset_sha256,
+                        "selection_criteria": raw["selection_criteria"],
+                        "budget": {
+                            "max_requests": max_requests,
+                            "per_candidate_cap": per_candidate_cap,
+                            "used_requests": total_budget.used,
+                            "exhausted": total_budget.exhausted,
+                        },
+                        "fast_path_evaluation": fast_path_summary,
+                        "candidates": cand_reports,
+                        "selection_decision": select_best_candidate(cand_reports),
+                    }
+                    _write_json_atomic(checkpoint_path, partial_report)
 
     return {
         "execution_status": "completed",
@@ -685,14 +762,15 @@ def main(argv: list[str] | None = None) -> int:
             local_files_only=args.local_files_only,
             max_requests=args.max_requests,
             per_candidate_cap=args.per_candidate_cap,
+            checkpoint_path=args.output,
+            emit_progress=True,
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
     if args.output is not None:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        _write_json_atomic(args.output, report)
 
     if args.json:
         print(json.dumps(report))

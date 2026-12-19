@@ -13,17 +13,17 @@ in `eval/results/` are preserved; use a fresh output directory for a rerun.
 
 ### Phase 7B Free-Model Selection Status
 
-See [Phase 7B live evaluation report](docs/phase7b_live_evaluation.md) for datasets, hard `InferenceBudget` limits, mock HTTP failure verification, and browser verification status. Live runs require `OPENROUTER_API_KEY` set privately in the environment or `.env`:
+See [Phase 7B live evaluation report](docs/phase7b_live_evaluation.md) for datasets, hard `InferenceBudget` limits, live results, daily quota blocker (`50/day` free tier), mock HTTP failure verification, and pending browser verification. Live runs read `OPENROUTER_API_KEY` from the environment or `.env`:
 
-| Candidate Model | Kind | Catalogue Tools | Catalogue Structured Outputs | Live Routing | Live Tool Success | Live Median ms |
-|---|---|---|---|---:|---:|---:|
-| `nvidia/nemotron-3.5-super-vl:free` | Explicit `:free` | Yes | Yes | TBD | TBD | TBD |
-| `z-ai/glm-5.3:free` | Explicit `:free` | Yes | Yes | TBD | TBD | TBD |
-| `google/gemma-4-31b-it:free` | Explicit `:free` | Yes | `response_format` | TBD | TBD | TBD |
-| `openrouter/free` | Dynamic router | Yes | Yes | TBD | TBD | TBD |
+| Candidate Model | Kind | Live Routing | 1st-Attempt Schema | Tool Success | Median ms | HTTP Calls | Notes |
+|---|---|---:|---:|---:|---:|---:|---|
+| `nvidia/nemotron-3.5-super-vl:free` | Explicit `:free` | **14/15** | **15/15** | **4/4** | 6,030.79 | 24 | Selected (1 semantic miss on `RT14`) |
+| `z-ai/glm-5.3:free` | Explicit `:free` | 11/15* | 11/15* | 0/4* | 5,287.87 | 27 | `11/11` before `HTTP 429` daily quota hit at `RT12` |
+| `google/gemma-4-31b-it:free` | Explicit `:free` | 0/15* | 0/15* | 0/4* | N/A | 30 | Blocked by `HTTP 429` daily quota (`50/day`) |
+| `openrouter/free` | Dynamic router | Preflight OK | — | — | 3,622.4 | 1 | Dynamic router verified separately |
 
-    .venv\Scripts\python.exe -m eval.model_selection_eval --local-files-only --output eval\results\model_selection.json
-    .venv\Scripts\python.exe -m eval.end_to_end_eval --model <SELECTED_FREE_MODEL> --local-files-only --output eval\results\end_to_end.json
+    .venv\Scripts\python.exe -m eval.model_selection_eval --candidates nvidia/nemotron-3.5-super-vl:free z-ai/glm-5.3:free google/gemma-4-31b-it:free --max-requests 90 --per-candidate-cap 30 --local-files-only --output eval\results\model_selection.json
+    .venv\Scripts\python.exe -m eval.end_to_end_eval --model nvidia/nemotron-3.5-super-vl:free --max-requests 45 --local-files-only --output eval\results\end_to_end.json
 
 Use Python 3.11+, authenticated google-colab-cli and a Colab session named agno-rag. Rotate any exposed credential. Put OPENROUTER_API_KEY in the remote environment or Colab Secrets with notebook access enabled. Never put it in a file being synced. The default model is openrouter/free. Live questions and retrieved sentences go to OpenRouter. Use only non-sensitive documents.
 

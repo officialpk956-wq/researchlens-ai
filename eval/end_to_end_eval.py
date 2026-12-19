@@ -125,6 +125,7 @@ def run_end_to_end_evaluation(
     settings: Settings | None = None,
     model_factory: ModelFactory | None = None,
     sleep_fn: Any | None = None,
+    emit_progress: bool = False,
 ) -> dict[str, Any]:
     """Run all 10 end-to-end cases against the production native Agno Workflow."""
     base_cfg = settings or get_settings()
@@ -213,6 +214,7 @@ def run_end_to_end_evaluation(
                 wf_kwargs["sleep_fn"] = sleep_fn
             workflow = build_workflow(store, embedder, **wf_kwargs)
 
+            daily_quota_exhausted = False
             for case in raw["cases"]:
                 allowed_ids: list[str] | None = None
                 if case.get("allowed_filenames") is not None:
@@ -220,12 +222,64 @@ def run_end_to_end_evaluation(
                         name_to_id[fn] for fn in case["allowed_filenames"] if fn in name_to_id
                     ]
 
+                if daily_quota_exhausted and not case.get("expected_zero_llm", False):
+                    case_results.append(
+                        {
+                            "id": case["id"],
+                            "label": case["label"],
+                            "query": case["query"],
+                            "passed": False,
+                            "failed_checks": ["blocked_openrouter_daily_quota"],
+                            "route": None,
+                            "status": "error",
+                            "agents_used": [],
+                            "rag_used": False,
+                            "tools_used": [],
+                            "retrieved_sources": [],
+                            "retrieved_chunk_ids": [],
+                            "llm_call_count": 0,
+                            "repair_count": 0,
+                            "provider_retry_count": 0,
+                            "retrieval_count": 0,
+                            "retrieval_path": "none",
+                            "latency_ms": 0.0,
+                            "requested_model": chosen_model,
+                            "returned_model": None,
+                            "provider_error_category": "rate_limited",
+                            "deterministic_fallback_used": False,
+                            "answer_preview": (
+                                "Skipped live LLM call: OpenRouter free-tier daily quota "
+                                "(50 requests/day) exhausted earlier in this run."
+                            ),
+                        }
+                    )
+                    if emit_progress:
+                        print(
+                            f"[e2e] {case['id']} ({case['label']}): SKIPPED (daily quota)",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    continue
+
                 resp = run_query(workflow, case["query"], allowed_document_ids=allowed_ids)
                 failed_checks = evaluate_case_checks(case, resp)
                 ok = len(failed_checks) == 0
                 if ok:
                     passed += 1
                 m = resp.execution_metrics
+                if (
+                    m.provider_error_category == "rate_limited"
+                    and "free-models-per-day" in resp.answer.lower()
+                ):
+                    daily_quota_exhausted = True
+                if emit_progress:
+                    print(
+                        f"[e2e] {case['id']} ({case['label']}): pass={ok} route={resp.route.value} "
+                        f"status={resp.status} llm={m.llm_call_count} "
+                        f"budget={budget.used}/{max_requests}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
                 case_results.append(
                     {
                         "id": case["id"],
@@ -300,6 +354,7 @@ def main(argv: list[str] | None = None) -> int:
             embedding_backend=args.backend,
             local_files_only=args.local_files_only,
             max_requests=args.max_requests,
+            emit_progress=True,
         )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
