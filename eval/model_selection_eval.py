@@ -64,8 +64,15 @@ _ABORT_CANDIDATE_ERRORS = {
     "authentication_error",
     "insufficient_credits",
     "access_restricted",
+    "daily_quota_exhausted",
     "model_unavailable",
     "budget_exhausted",
+}
+
+_ABORT_RUN_ERRORS = {
+    "daily_quota_exhausted",
+    "authentication_error",
+    "insufficient_credits",
 }
 
 
@@ -164,6 +171,7 @@ def _evaluate_candidate(
     max_transient_retries: int = 1,
     sleep_fn: Callable[[float], None] = time.sleep,
     emit_progress: bool = False,
+    pre_aborted_reason: str | None = None,
 ) -> dict[str, Any]:
     model_id = str(candidate["id"])
     if not is_allowed_free_model(model_id):
@@ -180,7 +188,7 @@ def _evaluate_candidate(
     latencies: list[float] = []
     returned_models: set[str] = set()
     error_counts: dict[str, int] = {}
-    aborted_reason: str | None = None
+    aborted_reason: str | None = pre_aborted_reason
     total_http_requests = 0
 
     def _consume_both_and_wrap(tracker: ModelCallTracker) -> Model:
@@ -475,11 +483,26 @@ def _evaluate_candidate(
     rt_post_repair = sum(1 for r in routing_rows if r["valid_after_repair"])
     tp_success = sum(1 for r in tool_rows if r["success"])
 
-    availability = (
-        "unavailable"
-        if aborted_reason in {"model_unavailable", "authentication_error", "insufficient_credits"}
-        else ("partial_budget_stop" if aborted_reason == "budget_exhausted" else "available")
-    )
+    _blocked_failures = _ABORT_CANDIDATE_ERRORS | {"rate_limited", "connection_error", "timeout"}
+    rt_completed = sum(1 for r in routing_rows if r["failure_type"] not in _blocked_failures)
+    tp_completed = sum(1 for r in tool_rows if r["failure_type"] not in _blocked_failures)
+
+    if aborted_reason == "daily_quota_exhausted":
+        availability = (
+            "unevaluated_daily_quota"
+            if rt_completed == 0 and tp_completed == 0
+            else "partial_daily_quota"
+        )
+    elif aborted_reason in {
+        "model_unavailable",
+        "authentication_error",
+        "insufficient_credits",
+    }:
+        availability = "unavailable"
+    elif aborted_reason == "budget_exhausted":
+        availability = "partial_budget_stop"
+    else:
+        availability = "available"
 
     return {
         "model_id": model_id,
@@ -491,6 +514,11 @@ def _evaluate_candidate(
             "numerator": rt_correct,
             "denominator": n_rt,
             "rate": round(rt_correct / max(1, n_rt), 4),
+        },
+        "completed_routing_accuracy": {
+            "numerator": rt_correct,
+            "denominator": rt_completed,
+            "rate": round(rt_correct / rt_completed, 4) if rt_completed > 0 else None,
         },
         "first_attempt_schema_valid": {
             "numerator": rt_first_valid,
@@ -507,6 +535,11 @@ def _evaluate_candidate(
             "denominator": n_tp,
             "rate": round(tp_success / max(1, n_tp), 4),
         },
+        "completed_tool_call_success": {
+            "numerator": tp_success,
+            "denominator": tp_completed,
+            "rate": round(tp_success / tp_completed, 4) if tp_completed > 0 else None,
+        },
         "median_latency_ms": round(statistics.median(latencies), 2) if latencies else None,
         "http_inference_requests": total_http_requests,
         "error_breakdown": error_counts,
@@ -521,7 +554,8 @@ def select_best_candidate(candidate_reports: list[dict[str, Any]]) -> dict[str, 
     if not viable:
         return {
             "selected_model": None,
-            "reason": "No candidate model completed available live evaluation.",
+            "provisional": True,
+            "reason": "No candidate model completed full available live evaluation.",
         }
 
     def _rank_key(c: dict[str, Any]) -> tuple[float, float, float, float, int, float]:
@@ -537,14 +571,17 @@ def select_best_candidate(candidate_reports: list[dict[str, Any]]) -> dict[str, 
         )
 
     best = max(viable, key=_rank_key)
+    has_blocked = any(c["availability"] != "available" for c in candidate_reports)
     rt = best["routing_accuracy"]
     fs = best["first_attempt_schema_valid"]
     tp = best["tool_call_success"]
+    prefix = "Provisionally selected" if has_blocked else "Selected"
     return {
         "selected_model": best["model_id"],
         "kind": best["kind"],
+        "provisional": has_blocked,
         "reason": (
-            f"Selected {best['model_id']} ({best['kind']}) by pre-declared priority: "
+            f"{prefix} {best['model_id']} ({best['kind']}) by pre-declared priority: "
             f"routing={rt['numerator']}/{rt['denominator']}, "
             f"first_schema={fs['numerator']}/{fs['denominator']}, "
             f"tools={tp['numerator']}/{tp['denominator']}, "
@@ -666,6 +703,7 @@ def run_model_selection(
             store.embed_pending_documents(embedder)
 
             cand_reports: list[dict[str, Any]] = []
+            run_abort_reason: str | None = None
             for idx, cand in enumerate(candidates, start=1):
                 cand_reports.append(
                     _evaluate_candidate(
@@ -683,14 +721,18 @@ def run_model_selection(
                         ),
                         sleep_fn=sleep_fn,
                         emit_progress=emit_progress,
+                        pre_aborted_reason=run_abort_reason,
                     )
                 )
+                c_done = cand_reports[-1]
+                if c_done.get("aborted_reason") in _ABORT_RUN_ERRORS:
+                    run_abort_reason = str(c_done["aborted_reason"])
                 if emit_progress:
-                    c_done = cand_reports[-1]
                     rt = c_done["routing_accuracy"]
                     tp = c_done["tool_call_success"]
                     _progress(
                         f"DONE {idx}/{len(candidates)} {c_done['model_id']}: "
+                        f"avail={c_done['availability']} "
                         f"route={rt['numerator']}/{rt['denominator']} "
                         f"tools={tp['numerator']}/{tp['denominator']} "
                         f"http={c_done['http_inference_requests']} "

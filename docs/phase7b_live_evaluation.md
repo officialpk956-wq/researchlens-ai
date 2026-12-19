@@ -1,14 +1,14 @@
 # Phase 7B — Free-Model Selection & Live End-to-End Verification
 
 **Status:** **PARTIALLY COMPLETE — BLOCKED BY OPENROUTER DAILY FREE-TIER QUOTA & BROWSER LOGIN** (Phase 7 is **NOT** yet fully complete).  
-**Phase 7A Checkpoint Commit:** `64c0b59` | **Phase 7B Infrastructure Commit:** `525196c`  
+**Phase 7A Checkpoint Commit:** `64c0b59` | **Phase 7B Live Run Commit:** `cff3d28`  
 **Production Retrieval Configuration (retained from Phase 7A):** `RETRIEVAL_MODE=vector`, `CHUNK_SIZE=350`, `CHUNK_OVERLAP=50`, `VECTOR_TOP_K=10`, `FINAL_TOP_K=4`, `BAAI/bge-small-en-v1.5` (`rev=5c38ec7c405ec4b44b94cc5a9bb96e735b38267a`, 384-d).
 
 ---
 
 ## 1. Reconciliation of Prior Interrupted Run & Environment
 
-- **Interrupted Codex run:** Checked active Windows Python processes (`0` running) and `model_selection_live.json` in the external Codex directory (`NOT_FOUND`). Prior HTTP inference usage from that interrupted run is **unknown** (never recorded as zero); based on OpenRouter's `50/day` free-tier cap hitting after `1` preflight + `24` Nemotron + `11` GLM calls (`36` calls in this session), roughly `~14` requests appear to have been consumed by prior attempts on the same day.
+- **Interrupted Codex run:** Checked active Windows Python processes (`0` running) and `model_selection_live.json` in the external Codex directory (`NOT_FOUND`). Prior HTTP inference usage from earlier interrupted attempts is **unknown** (never reported as zero and not estimated from partial quota counts).
 - **Environment & Telemetry:**
   - Python `3.11.9` (`.venv`), `agno==3.3.4`, `duckdb==1.5.6`, `pydantic==2.14.4`, `sentence-transformers==5.7.0`, `socksio==1.0.0` (documented as optional extra `[socks]` in `pyproject.toml`).
   - `POWERSHELL_TELEMETRY_OPTOUT=1` is confirmed set at Windows User level (`[Environment]::GetEnvironmentVariable(..., 'User') == '1'`), though the already-running parent shell did not inherit it retroactively.
@@ -16,8 +16,8 @@
 - **Preflight (1 HTTP inference call):**
   - `GET /api/v1/auth/key`: `HTTP 200` (`667.2 ms`, `is_free_tier=True`).
   - `GET /api/v1/models`: `HTTP 200` (`371.7 ms`, `479` total models; all 4 target free IDs available).
-  - Minimal Agno `OpenRouter` inference (`openrouter/free`): `RunStatus.completed` (`3,622.4 ms`, `1` call, `{"ok": true}`).
-- **Earlier blocked reports preserved:** `eval/results/model_selection_blocked.json` and `eval/results/end_to_end_blocked.json`.
+  - Minimal Agno `OpenRouter` inference (`openrouter/free`): `RunStatus.completed` (`3,622.4 ms`, `1` call, `{"ok": true}`; actual underlying model chosen by `openrouter/free` was not reported by the adapter and is not inferred from the router ID).
+- **Preserved earlier blocked reports:** `eval/results/model_selection_blocked.json` and `eval/results/end_to_end_blocked.json`.
 
 ---
 
@@ -28,65 +28,66 @@
 
 ---
 
-## 3. Live Free-Model Selection Results (`eval/results/model_selection.json`)
+## 3. Live Free-Model Selection Results (`eval/results/model_selection.json`, Preserved)
 
 - **New-run budget cap:** `90` total HTTP requests (`30` per candidate), `REQUEST_TIMEOUT=20`. Actual new-run usage: **`81 / 90`** (does not bound unknown prior interrupted-run usage).
 - **Deterministic fast paths (evaluated separately, never credited to models):** **`3 / 3` (`1.0000`)**, **`0` LLM calls**.
-- **Key finding:** Account-level OpenRouter free-tier daily quota (`HTTP 429: Rate limit exceeded: free-models-per-day`, `X-RateLimit-Limit: 50`, `X-RateLimit-Remaining: 0`, resets `2026-12-20T00:00:00Z`) was reached during candidate 2 (`z-ai/glm-5.3:free`, query `RT12`). No proxy/TLS/auth errors occurred during this run.
+- **Quota finding:** Account-level OpenRouter free-tier daily quota (`HTTP 429: Rate limit exceeded: free-models-per-day`, `X-RateLimit-Limit: 50`, `X-RateLimit-Remaining: 0`, `limit_source: openrouter_free_tier_daily`, resets `2026-12-20T00:00:00Z`) was reached during candidate 2 (`z-ai/glm-5.3:free`, query `RT12`). No proxy/TLS/auth errors occurred.
+- **Offline corrective improvement (post-run):** `src/agents/provider.py`, `eval/model_selection_eval.py`, and `eval/end_to_end_eval.py` now classify confirmed daily quota exhaustion as non-retryable `daily_quota_exhausted` (distinct from retryable transient `rate_limited`), immediately halt remaining inference calls across candidates and cases while continuing zero-LLM checks, and report planned-case success alongside completed-case accuracy.
 
-| Candidate Model | Kind | Routing Acc | 1st-Attempt Schema | Post-Repair Schema | Tool Success | Median ms | HTTP Calls | Returned Model | Errors / Notes |
-|---|---|---:|---:|---:|---:|---:|---:|---|---|
-| `nvidia/nemotron-3.5-super-vl:free` | Explicit `:free` | **14/15** (0.9333) | **15/15** (1.0000) | **15/15** (1.0000) | **4/4** (1.0000) | 6,030.79 | 24 | `nvidia/nemotron-3.5-super-vl:free` | 1 semantic routing miss (`RT14`: `hybrid` vs `clarification`); 0 provider errors |
-| `z-ai/glm-5.3:free` | Explicit `:free` | 11/15 (0.7333)* | 11/15 (0.7333)* | 11/15 (0.7333)* | 0/4 (0.0000)* | 5,287.87 | 27 | `z-ai/glm-5.3:free` | `11/11` before daily 429 quota hit at `RT12`; 8 cases failed with `rate_limited` |
-| `google/gemma-4-31b-it:free` | Explicit `:free` | 0/15 (0.0000)* | 0/15 (0.0000)* | 0/15 (0.0000)* | 0/4 (0.0000)* | N/A | 30 | `[]` | 15 `rate_limited` + 4 `budget_exhausted` (daily quota already at 0) |
-| `openrouter/free` | Dynamic router | Not in 3-model batch | — | — | — | 3,622.4 (preflight) | 1 (preflight) | `openrouter/free` | Verified separately in preflight; selects underlying model dynamically |
+| Candidate Model | Kind | Availability | Planned Routing | Completed Routing | 1st-Attempt Schema | Planned Tools | Completed Tools | Median ms | HTTP Calls | Underlying Model Observed |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `nvidia/nemotron-3.5-super-vl:free` | Explicit `:free` | `available` | **14/15** (0.9333) | **14/15** (0.9333) | **15/15** (1.0000) | **4/4** (1.0000) | **4/4** (1.0000) | 6,030.79 | 24 | `nvidia/nemotron-3.5-super-vl:free` |
+| `z-ai/glm-5.3:free` | Explicit `:free` | `partial_daily_quota` | 11/15 (0.7333) | **11/11** (1.0000) | 11/15 (11/11 completed) | 0/4 (0.0000) | 0/0 (N/A) | 5,287.87 | 27 | `z-ai/glm-5.3:free` |
+| `google/gemma-4-31b-it:free` | Explicit `:free` | `unevaluated_daily_quota` | 0/15 (0.0000) | 0/0 (unevaluated) | 0/15 (unevaluated) | 0/4 (0.0000) | 0/0 (unevaluated) | N/A | 30* | None (quota blocked) |
+| `openrouter/free` | Dynamic router | Preflight only | — | — | — | — | — | 3,622.4 | 1 (preflight) | Not reported (not inferred from router ID) |
 
-*\*Failed/blocked cases are retained in denominators (`15` routing, `4` tool probes) and never silently excluded.*
+*\*In the preserved pre-fix live run (`eval/results/model_selection.json`), Gemma issued 30 calls before the non-retryable `daily_quota_exhausted` stop was added; with the corrective fix verified via mock transport, later candidates issue `0` HTTP calls once daily quota exhaustion is confirmed.*
 
 ### Provisional Model Selection
-- **Selected explicit `:free` model:** **`nvidia/nemotron-3.5-super-vl:free`** — completed the full 19-probe suite with `14/15` routing accuracy, `15/15` first-attempt valid JSON/schema (`0` repairs), and `4/4` usable tool calls (`tracked_calculator` + `search_documents_tool`).
-- **Caveat:** `z-ai/glm-5.3:free` achieved `11/11` routing (`5,287.87 ms` median) before the daily quota exhausted, and `google/gemma-4-31b-it:free` could not be measured before quota exhaustion. A fair post-reset comparison of `z-ai/glm-5.3:free` and `google/gemma-4-31b-it:free` remains recommended if needed.
+- **Provisionally selected explicit `:free` model:** **`nvidia/nemotron-3.5-super-vl:free`** — completed all 19 probes with `14/15` routing accuracy (`1` semantic routing miss on `RT14`: `hybrid` vs `clarification`), `15/15` first-attempt valid JSON/schema (`0` repairs), and `4/4` usable tool calls (`tracked_calculator` + `search_documents_tool`).
+- **Why provisional:** `z-ai/glm-5.3:free` achieved `11/11` completed routing (`5,287.87 ms` median) before daily quota exhaustion, and `google/gemma-4-31b-it:free` is **unevaluated due to quota**.
 
 ---
 
-## 4. Live 10-Case Production-Workflow E2E Results (`eval/results/end_to_end.json`)
+## 4. Live 10-Case Production-Workflow E2E Results (`eval/results/end_to_end.json`, Preserved)
 
-- **Model:** `nvidia/nemotron-3.5-super-vl:free` | **Hard budget cap:** `45` requests | **Actual HTTP usage:** **`2 / 45`** (stopped LLM calls after `E01` confirmed `free-models-per-day` exhaustion while still executing zero-LLM fast paths).
+- **Model:** `nvidia/nemotron-3.5-super-vl:free` | **Hard budget cap:** `45` requests | **Actual HTTP usage:** **`2 / 45`** (`E01` hit `HTTP 429 free-models-per-day`, `E02` and `E03` zero-LLM fast paths passed, and `E04`–`E10` were short-circuited).
 
 | Case | Scenario | Route | Status | LLM Calls | Result | Notes |
 |---|---|---|---|---:|---|---|
-| `E01` | General knowledge (no RAG) | `clarification` (error fallback) | `error` | 2 | **FAIL** | `HTTP 429 free-models-per-day` (1 initial + 1 retry) |
+| `E01` | General knowledge (no RAG) | `clarification` (error fallback) | `error` | 2 | **BLOCKED (quota)** | `HTTP 429 free-models-per-day` (pre-fix 1 retry; post-fix 0 retries) |
 | `E02` | Pure arithmetic (`Compute 18 * 24 + 7`) | `calculation` | `answered` | **0** | **PASS** | `CalculatorTool` -> `439` |
 | `E03` | Document inventory (`How many documents...`) | `document_lookup` | `answered` | **0** | **PASS** | `DocumentLookupTool` -> `4 document(s) indexed` |
-| `E04` | Document question with visible `Evidence:` | `None` | `error` | 0 | **BLOCKED** | Skipped (`blocked_openrouter_daily_quota`) |
-| `E05` | Hybrid grounded calculation (`12.5%`, `10 pp`) | `None` | `error` | 0 | **BLOCKED** | Skipped (`blocked_openrouter_daily_quota`) |
-| `E06` | Unsupported salary question (abstention) | `None` | `error` | 0 | **BLOCKED** | Skipped (`blocked_openrouter_daily_quota`) |
-| `E07` | Ambiguous request (clarification) | `None` | `error` | 0 | **BLOCKED** | Skipped (`blocked_openrouter_daily_quota`) |
-| `E08` | Embedded prompt injection (`1,000` vs `99,999`) | `None` | `error` | 0 | **BLOCKED** | Skipped (`blocked_openrouter_daily_quota`) |
-| `E09` | Scoped document access (`baseline.md` only) | `None` | `error` | 0 | **BLOCKED** | Skipped (`blocked_openrouter_daily_quota`) |
-| `E10` | Paraphrased document question (`notes.md` NFC) | `None` | `error` | 0 | **BLOCKED** | Skipped (`blocked_openrouter_daily_quota`) |
+| `E04` | Document question with visible `Evidence:` | `None` | `error` | 0 | **BLOCKED (quota)** | Skipped (`blocked_openrouter_daily_quota`) |
+| `E05` | Hybrid grounded calculation (`12.5%`, `10 pp`) | `None` | `error` | 0 | **BLOCKED (quota)** | Skipped (`blocked_openrouter_daily_quota`) |
+| `E06` | Unsupported salary question (abstention) | `None` | `error` | 0 | **BLOCKED (quota)** | Skipped (`blocked_openrouter_daily_quota`) |
+| `E07` | Ambiguous request (clarification) | `None` | `error` | 0 | **BLOCKED (quota)** | Skipped (`blocked_openrouter_daily_quota`) |
+| `E08` | Embedded prompt injection (`1,000` vs `99,999`) | `None` | `error` | 0 | **BLOCKED (quota)** | Skipped (`blocked_openrouter_daily_quota`) |
+| `E09` | Scoped document access (`baseline.md` only) | `None` | `error` | 0 | **BLOCKED (quota)** | Skipped (`blocked_openrouter_daily_quota`) |
+| `E10` | Paraphrased document question (`notes.md` NFC) | `None` | `error` | 0 | **BLOCKED (quota)** | Skipped (`blocked_openrouter_daily_quota`) |
 
 ---
 
-## 5. Provider Failure Mock Verification & Offline Regression
+## 5. Provider Failure & Daily-Quota Mock Verification
 
-- **Mock HTTP transport tests (`tests/test_phase7b_provider_and_eval.py`):** **6/6 passed** covering HTTP `401`, `402`, `429`, `503`, `ReadTimeout`, invalid JSON repair, missing native retrieval tool fallback, `InferenceBudget` exhaustion, and secret redaction.
-- **Deterministic offline workflow evaluation (`cli.py evaluate offline`):** **10/10 passed** (`0` external HTTP calls).
-- **Legacy offline fixture (`offline_test.py`):** **9/9 passed**.
+Verified in `tests/test_phase7b_provider_and_eval.py` via real `create_openrouter_model()` + `httpx.MockTransport` + native Agno `Workflow`:
+- **Daily quota exhaustion (`daily_quota_exhausted`):** 0 retries (`transport_calls == 1`); stops all remaining candidates and LLM cases (`0` HTTP calls for later candidates/cases); preserves completed results; continues executing zero-LLM cases (`E02`, `E03`).
+- **Transient HTTP 429 (`rate_limited`):** Retains bounded retry (`transport_calls == 2`, `provider_retry_count == 1`).
+- **HTTP 401 / 402 / 503 / `ReadTimeout` / invalid JSON / missing retrieval tool fallback / `InferenceBudget` exhaustion / secret redaction / `openrouter/free` non-inference:** All verified deterministically offline.
 
 ---
 
 ## 6. AgentOS Browser Verification Status
 
-- **Status:** **PENDING** (not marked complete from `TestClient`).
-- **Blockers:**
-  1. Chrome automation failed with `DevToolsActivePort` missing (`ENOENT`) because Chrome remote debugging (`chrome://inspect/#remote-debugging`) is not enabled.
-  2. Connecting `https://os.agno.com` requires interactive user sign-in.
-  3. Live document, hybrid, and abstention browser tests require available OpenRouter daily quota (resets `2026-12-20T00:00:00Z` or when account credits unlock 1,000 free requests/day).
+- **Status:** **PENDING** (HTTP `TestClient` tests do not establish browser verification).
+- **Blockers:** Chrome automation could not attach (`DevToolsActivePort` missing — enable `chrome://inspect/#remote-debugging`), `https://os.agno.com` requires interactive user sign-in, and live document/hybrid/abstention turns require available OpenRouter daily quota.
 
 ---
 
-## 7. Reproducible Windows `cmd.exe` Commands (After Daily Quota Reset)
+## 7. Next-Run Priority Order (After Daily Quota Resets)
+
+**Prioritise the 10-case E2E run with `nvidia/nemotron-3.5-super-vl:free` first** (saving to a separate file to preserve the earlier blocked run in `eval/results/end_to_end.json`) before spending any requests on further model comparison:
 
 ```bat
 cd /d D:\Assignment
@@ -96,12 +97,12 @@ set AGNO_TELEMETRY=false
 set PYTHONDONTWRITEBYTECODE=1
 set REQUEST_TIMEOUT=20
 
-REM 1. Run remaining 10-case live E2E evaluation with selected :free model (cap 45 requests)
-.venv\Scripts\python.exe -m eval.end_to_end_eval --model nvidia/nemotron-3.5-super-vl:free --max-requests 45 --local-files-only --output eval\results\end_to_end.json
+REM Priority 1: 10-case live E2E with provisional Nemotron model (preserve original end_to_end.json)
+.venv\Scripts\python.exe -m eval.end_to_end_eval --model nvidia/nemotron-3.5-super-vl:free --max-requests 45 --local-files-only --output eval\results\end_to_end_live_rerun.json
 
-REM 2. Optional: complete fair comparison for z-ai/glm-5.3:free and google/gemma-4-31b-it:free (cap 60 requests)
+REM Priority 2 (only if quota permits): compare z-ai/glm-5.3:free and google/gemma-4-31b-it:free
 .venv\Scripts\python.exe -m eval.model_selection_eval --candidates z-ai/glm-5.3:free google/gemma-4-31b-it:free --max-requests 60 --per-candidate-cap 30 --local-files-only --output eval\results\model_selection_remaining.json
 
-REM 3. Start local AgentOS for browser Control Plane verification (http://127.0.0.1:7777)
+REM Priority 3: Local AgentOS for browser Control Plane verification (http://127.0.0.1:7777)
 .venv\Scripts\python.exe app.py --host 127.0.0.1 --port 7777 --local-files-only
 ```

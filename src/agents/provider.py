@@ -35,6 +35,7 @@ ProviderErrorCategory = Literal[
     "authentication_error",
     "insufficient_credits",
     "access_restricted",
+    "daily_quota_exhausted",
     "rate_limited",
     "provider_server_error",
     "connection_error",
@@ -51,6 +52,7 @@ _NON_RETRYABLE_CATEGORIES: set[str] = {
     "authentication_error",
     "insufficient_credits",
     "access_restricted",
+    "daily_quota_exhausted",
     "model_unavailable",
     "unsupported_tool_calling",
     "budget_exhausted",
@@ -88,6 +90,42 @@ class ProviderExecutionError(RuntimeError):
         self.safe_message = safe_msg
         self.status_code = status_code
         self.retry_after_seconds = retry_after_seconds
+
+
+def _is_daily_quota_exhausted(exc: Exception, low_msg: str) -> bool:
+    """Detect confirmed account-level daily quota exhaustion without flagging transient 429s.
+
+    Prefers structured provider error metadata (``error.metadata.limit_source``), with a
+    narrowly scoped fallback for OpenRouter's documented ``free-models-per-day`` message when
+    an upstream wrapper flattens the error body into a string.
+    """
+    body = getattr(exc, "body", None)
+    if body is None:
+        resp = getattr(exc, "response", None)
+        if resp is not None and hasattr(resp, "json"):
+            try:
+                body = resp.json()
+            except Exception:  # noqa: BLE001
+                body = None
+    if isinstance(body, dict):
+        err_obj = body.get("error") if isinstance(body.get("error"), dict) else body
+        if isinstance(err_obj, dict):
+            meta = err_obj.get("metadata")
+            if isinstance(meta, dict):
+                limit_source = str(meta.get("limit_source") or "").lower()
+                if limit_source == "openrouter_free_tier_daily":
+                    return True
+                headers = meta.get("headers")
+                if isinstance(headers, dict):
+                    rem = str(headers.get("X-RateLimit-Remaining", "")).strip()
+                    lim = str(headers.get("X-RateLimit-Limit", "")).strip()
+                    if rem == "0" and lim and "per-day" in str(err_obj.get("message", "")).lower():
+                        return True
+            err_msg = str(err_obj.get("message") or "").lower()
+            if "free-models-per-day" in err_msg:
+                return True
+
+    return "openrouter_free_tier_daily" in low_msg or "free-models-per-day" in low_msg
 
 
 def classify_provider_exception(exc: Exception) -> ProviderExecutionError:
@@ -153,6 +191,13 @@ def classify_provider_exception(exc: Exception) -> ProviderExecutionError:
             status_code=403,
         )
     if status_code == 429 or "429" in low or "rate limit" in low:
+        if _is_daily_quota_exhausted(exc, low):
+            return ProviderExecutionError(
+                "daily_quota_exhausted",
+                "OpenRouter free-tier daily quota exhausted (HTTP 429, non-retryable).",
+                status_code=429,
+                retry_after_seconds=retry_after,
+            )
         return ProviderExecutionError(
             "rate_limited",
             f"OpenRouter rate limit exceeded (HTTP 429): {msg}",
@@ -275,9 +320,13 @@ def instrument_model_for_tracking(
             tracker.native_tool_calling_used = True
         provider_data = getattr(response, "provider_data", None)
         if isinstance(provider_data, dict) and provider_data.get("model"):
-            tracker.reported_model = str(provider_data["model"])
-        elif not tracker.reported_model and getattr(model, "id", None):
-            tracker.reported_model = str(model.id)
+            reported = str(provider_data["model"])
+            if reported != "openrouter/free":
+                tracker.reported_model = reported
+        elif not tracker.reported_model:
+            model_id = str(getattr(model, "id", "") or "")
+            if model_id and model_id != "openrouter/free":
+                tracker.reported_model = model_id
         tracker.invocations.append(
             {
                 "model_id": getattr(model, "id", ""),

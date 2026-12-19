@@ -367,3 +367,180 @@ def test_model_selection_and_e2e_runners_free_only_blocked_and_budget_contracts(
     assert len(capped["candidates"]) == 2
     assert capped["candidates"][0]["routing_accuracy"]["denominator"] == 15
     assert capped["candidates"][1]["routing_accuracy"]["denominator"] == 15
+
+
+def _daily_quota_429_response() -> httpx.Response:
+    return httpx.Response(
+        429,
+        json={
+            "error": {
+                "message": "Rate limit exceeded: free-models-per-day.",
+                "code": 429,
+                "metadata": {
+                    "limit_source": "openrouter_free_tier_daily",
+                    "headers": {
+                        "X-RateLimit-Limit": "50",
+                        "X-RateLimit-Remaining": "0",
+                    },
+                },
+            }
+        },
+    )
+
+
+def test_daily_quota_exhausted_no_retry_stops_candidates_and_preserves_zero_llm_cases(
+    tmp_path: Path,
+) -> None:
+    store, svc, cfg = _make_store_and_settings(tmp_path)
+    try:
+        # 1. Provider adapter: daily quota 429 gets 0 retries (vs transient 429 which retries).
+        daily_calls = 0
+
+        def daily_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal daily_calls
+            daily_calls += 1
+            return _daily_quota_429_response()
+
+        with httpx.Client(transport=httpx.MockTransport(daily_handler)) as hc:
+            wf = build_workflow(
+                store,
+                svc,
+                model_factory=lambda: create_openrouter_model(cfg, http_client=hc),
+                settings=cfg,
+                max_transient_retries=2,
+                sleep_fn=lambda _: None,
+            )
+            r_daily = run_query(wf, "Explain bias vs variance briefly.")
+            assert r_daily.status == "error"
+            assert r_daily.execution_metrics.provider_error_category == "daily_quota_exhausted"
+            assert r_daily.execution_metrics.provider_retry_count == 0
+            assert daily_calls == 1
+            assert r_daily.execution_metrics.llm_call_count == 1
+
+        # 2. Model selection: candidate 1 completes RT01, hits daily quota on RT02 ->
+        #    stops immediately, preserves RT01, and candidate 2 issues 0 HTTP calls.
+        ms_calls = 0
+
+        def ms_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal ms_calls
+            ms_calls += 1
+            if ms_calls == 1:
+                return httpx.Response(
+                    200,
+                    json=_chat_completion_json(
+                        json.dumps(
+                            {
+                                "route": "general",
+                                "requires_retrieval": False,
+                                "required_tools": [],
+                                "document_scope": None,
+                                "routing_reason": "General ML explanation.",
+                            }
+                        ),
+                        model="z-ai/glm-5.3:free",
+                    ),
+                )
+            return _daily_quota_429_response()
+
+        with httpx.Client(transport=httpx.MockTransport(ms_handler)) as hc:
+            ms_report = run_model_selection(
+                candidate_ids=["z-ai/glm-5.3:free", "google/gemma-4-31b-it:free"],
+                embedding_backend="fixture",
+                max_requests=60,
+                per_candidate_cap=30,
+                settings=cfg,
+                model_factory_for_id=lambda mid: create_openrouter_model(
+                    cfg.model_copy(update={"openrouter_model": mid}),
+                    http_client=hc,
+                ),
+                sleep_fn=lambda _: None,
+            )
+
+        assert ms_calls == 2  # 1 completed RT01 + 1 daily-quota 429 on RT02; zero further calls!
+        c1, c2 = ms_report["candidates"]
+        assert c1["availability"] == "partial_daily_quota"
+        assert c1["routing_accuracy"] == {"numerator": 1, "denominator": 15, "rate": 0.0667}
+        assert c1["completed_routing_accuracy"] == {"numerator": 1, "denominator": 1, "rate": 1.0}
+        assert c1["http_inference_requests"] == 2
+        assert len(c1["routing_results"]) == 15
+        assert len(c1["tool_probe_results"]) == 4
+
+        assert c2["availability"] == "unevaluated_daily_quota"
+        assert c2["http_inference_requests"] == 0
+        assert c2["routing_accuracy"] == {"numerator": 0, "denominator": 15, "rate": 0.0}
+        assert c2["completed_routing_accuracy"] == {"numerator": 0, "denominator": 0, "rate": None}
+        assert len(c2["routing_results"]) == 15
+        assert len(c2["tool_probe_results"]) == 4
+
+        # 3. E2E runner: E01 hits daily quota (0 retries), E02 & E03 zero-LLM still PASS,
+        #    and E04-E10 issue 0 HTTP calls (all 10 planned cases visible).
+        e2e_calls = 0
+
+        def e2e_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal e2e_calls
+            e2e_calls += 1
+            return _daily_quota_429_response()
+
+        with httpx.Client(transport=httpx.MockTransport(e2e_handler)) as hc:
+            e2e_report = run_end_to_end_evaluation(
+                model_id="nvidia/nemotron-3.5-super-vl:free",
+                embedding_backend="fixture",
+                max_requests=45,
+                settings=cfg,
+                model_factory=lambda: create_openrouter_model(cfg, http_client=hc),
+                sleep_fn=lambda _: None,
+            )
+
+        assert e2e_calls == 1  # E01 failed once with 0 retries; E04-E10 made 0 HTTP calls!
+        assert e2e_report["budget"]["used_requests"] == 1
+        assert e2e_report["summary"]["passed"] == 2
+        assert e2e_report["summary"]["total"] == 10
+        by_id = {c["id"]: c for c in e2e_report["cases"]}
+        assert by_id["E01"]["provider_error_category"] == "daily_quota_exhausted"
+        assert by_id["E01"]["llm_call_count"] == 1
+        assert by_id["E02"]["passed"] is True and by_id["E02"]["llm_call_count"] == 0
+        assert by_id["E03"]["passed"] is True and by_id["E03"]["llm_call_count"] == 0
+        for cid in ("E04", "E05", "E06", "E07", "E08", "E09", "E10"):
+            assert by_id[cid]["provider_error_category"] == "daily_quota_exhausted"
+            assert by_id[cid]["llm_call_count"] == 0
+    finally:
+        store.close()
+
+
+def test_openrouter_free_router_does_not_infer_underlying_model_identity(tmp_path: Path) -> None:
+    store, svc, cfg = _make_store_and_settings(tmp_path)
+    router_cfg = cfg.model_copy(update={"openrouter_model": "openrouter/free"})
+    try:
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            # Provider echoes openrouter/free instead of concrete underlying model ID
+            return httpx.Response(
+                200,
+                json=_chat_completion_json(
+                    json.dumps(
+                        {
+                            "route": "general",
+                            "requires_retrieval": False,
+                            "required_tools": [],
+                            "document_scope": None,
+                            "routing_reason": "General explanation.",
+                        }
+                    ),
+                    model="openrouter/free",
+                ),
+            )
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as hc:
+            wf = build_workflow(
+                store,
+                svc,
+                model_factory=lambda: create_openrouter_model(router_cfg, http_client=hc),
+                settings=router_cfg,
+                max_transient_retries=0,
+                sleep_fn=lambda _: None,
+            )
+            r = run_query(wf, "Explain bias vs variance briefly.")
+            assert r.execution_metrics.requested_model == "openrouter/free"
+            assert r.execution_metrics.model_id == ""
+    finally:
+        store.close()

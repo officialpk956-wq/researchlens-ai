@@ -245,11 +245,11 @@ def run_end_to_end_evaluation(
                             "latency_ms": 0.0,
                             "requested_model": chosen_model,
                             "returned_model": None,
-                            "provider_error_category": "rate_limited",
+                            "provider_error_category": "daily_quota_exhausted",
                             "deterministic_fallback_used": False,
                             "answer_preview": (
-                                "Skipped live LLM call: OpenRouter free-tier daily quota "
-                                "(50 requests/day) exhausted earlier in this run."
+                                "Skipped live LLM call: confirmed account-level daily quota "
+                                "exhaustion earlier in this evaluation run."
                             ),
                         }
                     )
@@ -267,10 +267,7 @@ def run_end_to_end_evaluation(
                 if ok:
                     passed += 1
                 m = resp.execution_metrics
-                if (
-                    m.provider_error_category == "rate_limited"
-                    and "free-models-per-day" in resp.answer.lower()
-                ):
+                if m.provider_error_category == "daily_quota_exhausted":
                     daily_quota_exhausted = True
                 if emit_progress:
                     print(
