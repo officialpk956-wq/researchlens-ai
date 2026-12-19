@@ -167,5 +167,22 @@ REM Priority 3: Local AgentOS for browser Control Plane verification (http://127
 - **Groq JSON-mode structured output (`src/agents/retriever_agent.py`, `src/workflow.py`):** Enabled `output_schema=CandidateResearchOutput` and `use_json_mode=True` specifically when the model is an Agno `Groq` instance (preserving OpenRouter's verified behavior unchanged), keeping `tools=[search_documents]` as the sole application tool and avoiding duplicate schema injection in `build_research_prompt`.
 - **Honor provider `Retry-After` (`src/agents/provider.py`):** Extracted `Retry-After` from both HTTP response headers (including `httpx.Headers` across Agno exception wrappers) and Groq's `"Please try again in Xs"` body hint, honoring valid delays up to `30s` whenever they fit inside the request deadline while keeping 1:1 HTTP call accounting.
 
+---
+
+## 11. Groq E10 Live Compatibility Diagnostic (`openai/gpt-oss-120b`, Commit `c71f8be`)
+
+> **Classification:** Provider-integration diagnostic — **not** model-quality evidence.
+
+### Observed Live Result (`eval/results/end_to_end_groq_e10_rerun.json`, `2/8` HTTP requests)
+- **Routing:** `E10` reached the correct `document` route.
+- **Provider API limitation established live:** Groq rejected the Research Agent call with HTTP 400:
+  `"json mode cannot be combined with tool/function calling"` (`param: response_format`).
+
+### Architectural Resolution
+- **Groq Research compatibility path (`src/workflow.py`, `src/agents/retriever_agent.py`):** Groq executes the bounded application-controlled `_execute_bounded_search()` first (preserving document scope, DuckDB retrieval, `search_documents` tool records, retrieval limits, and Phase 4 evidence validation), then invokes a tool-free Groq Research synthesis Agent (`create_research_synthesis_agent`, `tools=[]`, `output_schema=CandidateResearchOutput`, `use_json_mode=True`) in a single LLM call. Logged as `retrieval_path="deterministic_fallback"`, `execution_mode="deterministic_fallback"`, `deterministic_fallback_used=True`, `native_tool_calling_used=False`, with `search_documents` in `tools_used`.
+- **OpenRouter path preserved:** OpenRouter retains native `search_documents` tool calling (`create_research_agent` without JSON mode) plus manual Pydantic validation and one-shot repair unchanged.
+- **No Groq request ever combines tools and JSON mode:** Enforced structurally by separate agent factories and verified by a strict HTTP 400 mock guard.
+
+
 
 

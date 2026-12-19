@@ -52,6 +52,7 @@ from src.agents.retriever_agent import (
     build_research_fallback_prompt,
     build_research_prompt,
     create_research_agent,
+    create_research_synthesis_agent,
     is_groq_model,
 )
 from src.calculations import validate_and_execute_grounded_calculation
@@ -885,65 +886,77 @@ def build_workflow(
                 abstention_branch=abstention_branch,
             )
 
-        try:
-            candidate_out, _ = _run_step_with_provider(
-                ctx,
-                lambda m: create_research_agent(
-                    m,
-                    search_tool,
-                    tool_call_limit=cfg.max_retrieval_attempts,
-                ),
-                lambda m: build_research_prompt(
+        # Groq forbids combining response_format={"type":"json_object"} with tool calling.
+        # Use the supported compatibility path: deterministic application-controlled retrieval
+        # followed by one tool-free JSON-mode Research synthesis call.
+        active_prov = ctx.active_provider or provider_order[0]
+        use_deterministic_groq_path = (
+            model_factory is None or provider_model_factory is not None
+        ) and active_prov == "groq"
+
+        if not use_deterministic_groq_path:
+            try:
+                prompt = build_research_prompt(
                     ctx.query,
                     is_hybrid=is_hybrid,
                     effective_scope=ctx.effective_scope,
-                    use_json_mode=is_groq_model(m),
-                ),
-                CandidateResearchOutput,
-            )
-        except ProviderExecutionError as exc:
-            if exc.category == "unsupported_tool_calling":
-                # Free model lacks native tool calling -> deterministic retrieval fallback!
-                fallback_used = True
-                ctx.tracker.deterministic_fallback_used = True
-                ctx.tracker.provider_error_category = None
-            else:
-                ctx.provider_error = exc
-                ctx.final_status = "error"
-                ctx.final_answer_body = f"Research step failed ({exc.category}): {exc.safe_message}"
-                if exc.category == "timeout":
-                    _preserve_timeout_evidence()
-                ctx.research_diagnostics = _build_diag(
-                    cand_out=None, val=None, abstention_branch="provider_error"
                 )
-                return StepOutput(
-                    content=ctx.final_answer_body, success=False, error=exc.safe_message
+                candidate_out, _ = _run_step_with_provider(
+                    ctx,
+                    lambda m: create_research_agent(
+                        m,
+                        search_tool,
+                        tool_call_limit=cfg.max_retrieval_attempts,
+                    ),
+                    prompt,
+                    CandidateResearchOutput,
                 )
+            except ProviderExecutionError as exc:
+                if exc.category == "unsupported_tool_calling":
+                    # Free model lacks native tool calling -> deterministic retrieval fallback!
+                    fallback_used = True
+                    ctx.tracker.deterministic_fallback_used = True
+                    ctx.tracker.provider_error_category = None
+                else:
+                    ctx.provider_error = exc
+                    ctx.final_status = "error"
+                    ctx.final_answer_body = (
+                        f"Research step failed ({exc.category}): {exc.safe_message}"
+                    )
+                    if exc.category == "timeout":
+                        _preserve_timeout_evidence()
+                    ctx.research_diagnostics = _build_diag(
+                        cand_out=None, val=None, abstention_branch="provider_error"
+                    )
+                    return StepOutput(
+                        content=ctx.final_answer_body, success=False, error=exc.safe_message
+                    )
 
-        # If model answered WITHOUT calling search_documents (or lacked tool calling),
-        # reject ungrounded claims and execute deterministic retrieval within the shared budget.
+        # Deterministic retrieval compatibility path (Groq) OR fallback when a native-tool model
+        # answered without calling search_documents / lacked tool calling.
         if ctx.latest_retrieval is None:
             fallback_used = True
             ctx.tracker.deterministic_fallback_used = True
             _execute_bounded_search(ctx.query)
             if ctx.latest_retrieval is not None and ctx.latest_retrieval.selected_chunks:
+                retrieved_for_synthesis = ctx.latest_retrieval
                 try:
-                    fb_prompt = build_research_fallback_prompt(
-                        ctx.query,
-                        ctx.latest_retrieval,
-                        is_hybrid=is_hybrid,
-                    )
                     candidate_out, _ = _run_step_with_provider(
                         ctx,
-                        lambda m: create_research_agent(m, None, tool_call_limit=1),
-                        fb_prompt,
+                        create_research_synthesis_agent,
+                        lambda m: build_research_fallback_prompt(
+                            ctx.query,
+                            retrieved_for_synthesis,
+                            is_hybrid=is_hybrid,
+                            use_json_mode=is_groq_model(m),
+                        ),
                         CandidateResearchOutput,
                     )
                 except ProviderExecutionError as exc:
                     ctx.provider_error = exc
                     ctx.final_status = "error"
                     ctx.final_answer_body = (
-                        f"Research fallback failed ({exc.category}): {exc.safe_message}"
+                        f"Research synthesis failed ({exc.category}): {exc.safe_message}"
                     )
                     if exc.category == "timeout":
                         _preserve_timeout_evidence()
