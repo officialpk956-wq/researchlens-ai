@@ -878,6 +878,124 @@ def validate_extracted_facts(
     )
 
 
+# Patterns for legitimate non-claim digits (citation labels, section/page refs, code/ID tokens)
+# stripped before answer-level numerical claim verification.
+_NON_CLAIM_NUM_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\[C\d+\]", re.IGNORECASE),
+    re.compile(r"\[\d+\]"),
+    re.compile(
+        r"\b(?:section|table|figure|fig\.?|page|pages|phase|step|appendix)\s+\d+(?:\.\d+)*\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b[A-Za-z][A-Za-z0-9_-]*-[A-Za-z0-9_-]*\d[A-Za-z0-9_.-]*\b"),
+    re.compile(r"\bv\d+(?:\.\d+)+\b", re.IGNORECASE),
+)
+
+
+def _strip_non_claim_numbers(text: str) -> str:
+    cleaned = text
+    for pat in _NON_CLAIM_NUM_PATTERNS:
+        cleaned = pat.sub(" ", cleaned)
+    return cleaned
+
+
+def verify_answer_numerical_grounding(
+    answer_text: str,
+    valid_citations: list[ValidatedCitation],
+    valid_facts: list[ExtractedFact] | None = None,
+) -> tuple[bool, list[str]]:
+    """Deterministically verify that every numerical claim in ``answer_text`` is grounded.
+
+    Prevents a model from attaching a valid citation (e.g. quoting 80%) while emitting an
+    unsupported number (e.g. 95%) in ``answer_text``, even when ``facts=[]``.
+    Legitimate non-claim digits ([C1], EXP-SYN-BASE-01, Section 2, v1.5) are excluded.
+    """
+    sanitized = _strip_non_claim_numbers(answer_text)
+    clauses = _split_clauses_with_spans(sanitized)
+    if not clauses:
+        return True, []
+
+    violations: list[str] = []
+    for _, _, clause in clauses:
+        subclauses = _split_compound_numeric_subclauses(clause)
+        for sub in subclauses:
+            mentions = _extract_numeric_mentions(sub)
+            if not mentions:
+                continue
+            if not valid_citations:
+                violations.append(
+                    f"Unsupported numerical claim in answer ({sub!r}): no accepted citations."
+                )
+                continue
+
+            sub_metrics = extract_metric_identities(sub) or extract_metric_identities(clause)
+            sub_quals = extract_qualifiers(sub)
+            parent_quals = extract_qualifiers(clause)
+            merged_quals = [sq or pq for sq, pq in zip(sub_quals, parent_quals, strict=True)]
+
+            for target_val, target_unit, raw_match in mentions:
+                supported = False
+                for cit in valid_citations:
+                    # Must appear in the citation's verbatim quote.
+                    quote_mentions = _extract_numeric_mentions(cit.quote)
+                    if not any(v == target_val and u == target_unit for v, u, _ in quote_mentions):
+                        continue
+
+                    # Recover trusted surrounding clause(s) for cit.quote in cit.full_text
+                    occurrences = _recover_trusted_clauses(cit.full_text, cit.quote)
+                    trusted_clauses = [
+                        c
+                        for occ in occurrences
+                        for c in occ
+                        if any(
+                            v == target_val and u == target_unit
+                            for v, u, _ in _extract_numeric_mentions(c)
+                        )
+                    ] or [cit.quote]
+
+                    for t_clause in trusted_clauses:
+                        t_metrics = extract_metric_identities(t_clause)
+                        if sub_metrics and t_metrics and sub_metrics.isdisjoint(t_metrics):
+                            continue
+                        t_quals = extract_qualifiers(t_clause)
+                        qual_conflict = any(
+                            req_q and t_q and req_q.isdisjoint(t_q)
+                            for req_q, t_q in zip(merged_quals, t_quals, strict=True)
+                        )
+                        if qual_conflict:
+                            continue
+                        supported = True
+                        break
+                    if supported:
+                        break
+
+                if not supported:
+                    violations.append(
+                        f"Unsupported numerical claim '{raw_match.strip()}' in answer: "
+                        "not substantiated by accepted citations with matching unit, metric, "
+                        "and qualifiers."
+                    )
+
+    return len(violations) == 0, violations
+
+
+def build_verified_evidence_answer(
+    valid_citations: list[ValidatedCitation],
+    *,
+    partial_omission_note: bool = False,
+) -> str:
+    """Construct a strictly trusted answer solely from accepted verbatim citations."""
+    if not valid_citations:
+        return "Insufficient verified evidence in the authorized documents."
+    joined = " ".join(f"{c.quote} {c.label}" for c in valid_citations)
+    if partial_omission_note:
+        return (
+            f"Verified evidence: {joined} "
+            "(Additional unverified claims in the draft answer were omitted.)"
+        )
+    return joined
+
+
 def render_evidence_section(citations: list[ValidatedCitation]) -> str:
     """Render a transparent, deterministic Evidence section from validated citations."""
     if not citations:

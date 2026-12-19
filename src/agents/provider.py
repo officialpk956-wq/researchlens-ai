@@ -155,7 +155,19 @@ def classify_provider_exception(exc: Exception) -> ProviderExecutionError:
             f"Requested free OpenRouter model is unavailable: {msg}",
             status_code=404,
         )
-    if "500" in low or "502" in low or "503" in low or "504" in low:
+    if any(
+        tok in low
+        for tok in (
+            "500",
+            "502",
+            "503",
+            "504",
+            "internal server error",
+            "bad gateway",
+            "service unavailable",
+            "gateway timeout",
+        )
+    ):
         return ProviderExecutionError(
             "provider_server_error",
             f"OpenRouter upstream server error: {msg}",
@@ -210,23 +222,35 @@ def instrument_model_for_tracking(model: Model, tracker: ModelCallTracker) -> Mo
     return model
 
 
-def create_openrouter_model(settings: Settings | None = None) -> OpenRouter:
-    """Create a validated free-only Agno OpenRouter model instance for live inference."""
+def create_openrouter_model(
+    settings: Settings | None = None,
+    *,
+    http_client: Any | None = None,
+) -> OpenRouter:
+    """Create a validated free-only Agno OpenRouter model instance for live inference.
+
+    Disables BOTH Agno-level retries (``retries=0``) and underlying OpenAI SDK retries
+    (``max_retries=0``; OpenAI SDK otherwise defaults to ``DEFAULT_MAX_RETRIES=2``) so that
+    retry policy is owned exclusively by ``run_agent_for_schema`` and ``llm_call_count``
+    matches actual HTTP inference requests 1:1.
+    """
     cfg = settings or get_settings()
     try:
         api_key = cfg.require_openrouter_api_key()
     except (ValueError, RuntimeError) as exc:
         raise ProviderExecutionError("missing_api_key", str(exc)) from exc
 
-    # Disable internal Agno retries (retries=0) so application-level bounded retries
-    # do not multiply provider requests unpredictably.
-    return OpenRouter(
-        id=cfg.openrouter_model,
-        api_key=api_key,
-        base_url=cfg.openrouter_base_url,
-        timeout=float(cfg.request_timeout),
-        retries=0,
-    )
+    kwargs: dict[str, Any] = {
+        "id": cfg.openrouter_model,
+        "api_key": api_key,
+        "base_url": cfg.openrouter_base_url,
+        "timeout": float(cfg.request_timeout),
+        "retries": 0,
+        "max_retries": 0,
+    }
+    if http_client is not None:
+        kwargs["http_client"] = http_client
+    return OpenRouter(**kwargs)
 
 
 def strip_json_fences(raw: str) -> str:

@@ -153,3 +153,43 @@ Evidence:
 - **No conversation memory:** Each `run_query()` call is stateless and isolated by design in Phase 5.
 - **Opt-in live OpenRouter smoke test:** `eval/live_smoke.py` requires a valid `OPENROUTER_API_KEY`; without credentials, live verification is explicitly marked `BLOCKED` while all deterministic Agno Workflow and real-BGE integration tests run offline.
 - **UI deferred to Phase 6:** Rich CLI presentation and Agno AgentOS Control Plane server wiring belong to Phase 6.
+
+---
+
+## 10. Phase 5 Corrective Engineering Pass (Defects A, B, C & Telemetry)
+
+An independent audit of commit `e9bcbac` identified three correctness/accounting issues and one external-environment telemetry observation. All three issues were reproduced with automated tests before being fixed.
+
+### Defect A — Empty Metadata Scope Expansion (`src/workflow.py`)
+- **Root cause:** `doc_lookup_executor` checked `if req_scope:` instead of distinguishing `None` vs `[]`, treating an explicitly empty selection (`document_scope=[]`) as unrestricted within `permitted_docs`.
+- **Fix:** `doc_lookup_executor` now delegates directly to `compute_effective_document_scope(store, allowed_document_ids=..., requested_scope=...)`, unifying scope semantics across Router, Research, Hybrid, and Metadata Lookup:
+  - `None` → all application-permitted documents.
+  - `[]` → explicitly empty selection (returns `0 documents`, never broadens).
+  - Unknown/unauthorized references → never broaden; mixed permitted + unauthorized returns only the permitted intersection.
+- **Verification:** All 10 scope matrix cases (model `None`, model `[]`, app `[]`, both `[]`, single permitted, mixed permitted + unauthorized, unknown, duplicates, filename selection, sequential scope switch) pass in `tests/test_workflow_phase5_corrections.py`.
+
+### Defect B — Answer-Level Numerical Grounding & Partial Evidence (`src/evidence.py`, `src/workflow.py`)
+- **Root cause:** When `candidate_out.sufficient_evidence=True` and a valid citation existed (e.g. quoting `80%`), `research_executor` copied `candidate_out.answer` directly into `FinalResponse.answer` even when `facts=[]` and the answer text claimed an unsupported number (`95%`) or when `validation.status == "partial"` (e.g. `80%` supported + `98%` unsupported). Additionally, untrusted `candidate_out.missing_information` and hybrid `decision.explanation` strings could leak unverified numbers into `FinalResponse.answer`, and `ResearchResult` lacked `abstention_reason` when `sufficient_evidence=False`.
+- **Fix:**
+  - Added `verify_answer_numerical_grounding()` in `src/evidence.py`, which strips legitimate non-claim digits (`[C1]`, `EXP-SYN-BASE-01`, `Section 2`, `v1.5`) and verifies every remaining numerical claim in the answer against accepted citations (value, unit, metric identity, and qualifiers).
+  - Added `build_verified_evidence_answer()` so whenever `validation.status == "partial"` or answer-level grounding fails, the unverified model draft is replaced with strictly trusted verbatim evidence (`Verified evidence: <quote> [C1] (Additional unverified claims in the draft answer were omitted.)`).
+  - Untrusted model `missing_information`, `conflicts`, and ungrounded `decision.explanation` strings are never copied verbatim into `FinalResponse.answer`.
+- **Limitations:** Deterministic answer-level grounding verifies numerical values, units, metric identities, and mutually exclusive qualifiers; it does not claim full semantic entailment of arbitrary non-numerical free-text paraphrases.
+
+### Defect C — Actual Provider HTTP Request Accounting & Retry Ownership (`src/agents/provider.py`)
+- **Root cause:** Although `OpenRouter` was constructed with `retries=0`, the underlying OpenAI Python SDK defaults to `DEFAULT_MAX_RETRIES = 2` whenever `max_retries` is not explicitly set (`OpenRouter(retries=0)` left `client.max_retries == 2`). Furthermore, Agno workflow `Step` defaults to step retries unless `max_retries=0` is set, and Agno's `Agent.run()` strips the numeric `500` code from `"Internal server error"` responses.
+- **Fix:**
+  - `create_openrouter_model()` now explicitly passes `retries=0, max_retries=0` (confirmed `model.get_client().max_retries == 0`) and supports an injectable `http_client` for deterministic transport testing.
+  - All workflow `Step` instances set `max_retries=0`, so retry policy is owned exclusively by `run_agent_for_schema()`.
+  - `classify_provider_exception()` recognizes stripped HTTP 5xx strings (`internal server error`, `bad gateway`, `service unavailable`, `gateway timeout`).
+- **Counter definitions:** With Agno retries (`0`), OpenAI SDK retries (`0`), and Step retries (`0`) all disabled, every `Model.invoke()` corresponds **1:1** to a single HTTP inference request:
+  - `llm_call_count` == actual HTTP inference requests sent.
+  - `provider_retry_count` == transient HTTP retries (`429`/`5xx`/timeout) executed by `run_agent_for_schema()`.
+  - `repair_count` == compact structured-output repair turns executed after Pydantic validation failure.
+- **Mock HTTP Transport Verification (`httpx.MockTransport`):** Verified 1:1 HTTP-to-counter equality across all 9 scenarios: 200 OK (`1`), 429→200 (`2`, `retry=1`), 500→200 (`2`, `retry=1`), 401 (`1`, `retry=0`), 402 (`1`, `retry=0`), `ReadTimeout` (`2`, `retry=1`), malformed JSON repair (`2`, `repair=1`), tool call + interpretation (`2`, `native_tool_calling_used=True`), and 429→malformed JSON→repair (`3`, `retry=1`, `repair=1`).
+
+### Offline Telemetry Investigation (`dc.services.visualstudio.com`)
+- Scanned the entire repository (`*.py`) and core installed packages (`agno`, `openai`, `duckdb`, `sentence_transformers`, `pydantic`) for `dc.services.visualstudio.com` and Application Insights endpoints: **0 hits**.
+- All Agno `Agent` and `Workflow` instances in production and test code explicitly configure `telemetry=False`.
+- Conclusion: The `dc.services.visualstudio.com` request observed in the external audit environment originates from host/IDE-level Microsoft Visual Studio / VS Code telemetry, not from ResearchLens AI or its Python dependencies.
+

@@ -52,8 +52,10 @@ from src.calculations import validate_and_execute_grounded_calculation
 from src.config import Settings, get_settings
 from src.evidence import (
     assemble_final_response,
+    build_verified_evidence_answer,
     validate_citations,
     validate_extracted_facts,
+    verify_answer_numerical_grounding,
 )
 from src.rag.embeddings import EmbeddingService
 from src.rag.store import Store
@@ -381,18 +383,17 @@ def build_workflow(
 
         t0 = time.perf_counter()
         raw_out = lookup_documents(store, DocumentLookupInput(operation="list"))
-        permitted_docs = _filter_docs_by_allowed(raw_out.documents, ctx.allowed_document_ids)
-        # If coordinator specified a filename/doc filter, narrow within permitted_docs.
         req_scope = ctx.routing_decision.document_scope if ctx.routing_decision else None
-        if req_scope:
-            scope_lower = {s.lower() for s in req_scope}
-            filtered_docs = [
-                d
-                for d in permitted_docs
-                if d.document_id in req_scope or d.filename.lower() in scope_lower
-            ]
+        scope_res = compute_effective_document_scope(
+            store,
+            allowed_document_ids=ctx.allowed_document_ids,
+            requested_scope=req_scope,
+        )
+        if scope_res.effective_document_ids is None:
+            filtered_docs = list(raw_out.documents)
         else:
-            filtered_docs = permitted_docs
+            eff_set = set(scope_res.effective_document_ids)
+            filtered_docs = [d for d in raw_out.documents if d.document_id in eff_set]
 
         ctx.lookup_call_count += 1
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -632,6 +633,7 @@ def build_workflow(
                 retrieved_chunks=[],
                 extracted_facts=[],
                 citations=[],
+                abstention_reason="No relevant passages were retrieved from authorized docs.",
                 missing_information=validation.missing_requirements,
             )
         else:
@@ -665,23 +667,44 @@ def build_workflow(
                     conflicts=candidate_out.conflicts,
                 )
 
+            # Answer-level numerical grounding & safe partial-evidence handling:
+            # 1. Never authorize candidate_out.answer blindly on partial validation.
+            # 2. Never let unsupported numerical claims slip through via facts=[] + valid citation.
+            # 3. Never copy untrusted model missing_information/conflicts into FinalResponse.answer.
             sufficient = (
                 candidate_out.sufficient_evidence
                 and validation.status in ("supported", "partial")
                 and bool(validation.valid_citations)
             )
-            answer_text = (
-                candidate_out.answer
-                if sufficient
-                else (
-                    "Insufficient verified evidence in the authorized documents."
-                    + (
-                        f" Missing: {'; '.join(candidate_out.missing_information)}."
-                        if candidate_out.missing_information
-                        else ""
-                    )
+            answer_grounded = True
+            answer_violations: list[str] = []
+            if sufficient:
+                answer_grounded, answer_violations = verify_answer_numerical_grounding(
+                    candidate_out.answer,
+                    validation.valid_citations,
+                    validation.valid_facts,
                 )
-            )
+
+            if not sufficient:
+                answer_text = "Insufficient verified evidence in the authorized documents."
+            elif validation.status == "partial" or not answer_grounded:
+                # Replace unverified/partial draft with strictly trusted verbatim evidence.
+                answer_text = build_verified_evidence_answer(
+                    validation.valid_citations,
+                    partial_omission_note=True,
+                )
+                if answer_violations:
+                    validation = validation.model_copy(
+                        update={
+                            "rejected_reasons": [
+                                *validation.rejected_reasons,
+                                *answer_violations,
+                            ]
+                        }
+                    )
+            else:
+                answer_text = candidate_out.answer
+
             research_res = ResearchResult(
                 query=ctx.query,
                 sufficient_evidence=sufficient,
@@ -693,9 +716,13 @@ def build_workflow(
                 ],
                 extracted_facts=validation.valid_facts,
                 citations=[vc.chunk_id for vc in validation.valid_citations],
-                missing_information=candidate_out.missing_information
-                or validation.missing_requirements,
-                conflicts=candidate_out.conflicts or validation.conflicts,
+                abstention_reason=(
+                    None
+                    if sufficient
+                    else "Insufficient verified evidence in the authorized documents."
+                ),
+                missing_information=validation.missing_requirements,
+                conflicts=validation.conflicts,
             )
 
         ctx.validated_citations = validation.valid_citations
@@ -793,7 +820,17 @@ def build_workflow(
             ):
                 ctx.validated_citations = prev.validation_result.valid_citations
                 ctx.final_status = "insufficient_evidence"
-                ctx.final_answer_body = decision.explanation
+                # Never leak unverified numbers from model explanation into FinalResponse
+                exp_ok, _ = verify_answer_numerical_grounding(
+                    decision.explanation,
+                    prev.validation_result.valid_citations,
+                    prev.validation_result.valid_facts,
+                )
+                ctx.final_answer_body = (
+                    decision.explanation
+                    if exp_ok
+                    else "Insufficient verified evidence to execute the requested calculation."
+                )
                 return StepOutput(content=decision)
 
             t0 = time.perf_counter()
@@ -960,13 +997,15 @@ def build_workflow(
         )
         return StepOutput(content=final_resp)
 
-    # Register native Agno Steps
-    calc_step = Step(name="calculator_step", executor=calculator_executor)
-    doc_lookup_step = Step(name="doc_lookup_step", executor=doc_lookup_executor)
-    research_step = Step(name="research_step", executor=research_executor)
-    general_step = Step(name="general_step", executor=general_executor)
-    clarification_step = Step(name="clarification_step", executor=clarification_executor)
-    finalize_step = Step(name="finalize_step", executor=finalize_executor)
+    # Register native Agno Steps (max_retries=0 so step retries never multiply provider calls)
+    calc_step = Step(name="calculator_step", executor=calculator_executor, max_retries=0)
+    doc_lookup_step = Step(name="doc_lookup_step", executor=doc_lookup_executor, max_retries=0)
+    research_step = Step(name="research_step", executor=research_executor, max_retries=0)
+    general_step = Step(name="general_step", executor=general_executor, max_retries=0)
+    clarification_step = Step(
+        name="clarification_step", executor=clarification_executor, max_retries=0
+    )
+    finalize_step = Step(name="finalize_step", executor=finalize_executor, max_retries=0)
 
     # ------------------------------------------------------------------
     # NATIVE AGNO ROUTER SELECTOR
