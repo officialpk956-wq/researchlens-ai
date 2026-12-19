@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import logging
 import math
 import re
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -16,7 +19,16 @@ from src.config import Settings, get_settings
 from src.rag.embeddings import EmbeddingService, validate_embedding_vector
 from src.schemas import DocumentChunk, DocumentMetadata, RetrievedChunk
 
+logger = logging.getLogger(__name__)
+
 OFFLINE_EMBEDDING_MODEL = "offline-hash-v1"
+FTS_STEMMER = "porter"
+FTS_STOPWORDS = "english"
+FTS_IGNORE_PATTERN = "[^a-z0-9_]+"
+FTS_TOKENIZER_SIGNATURE = (
+    f"fts-v1|stemmer={FTS_STEMMER}|stopwords={FTS_STOPWORDS}|"
+    f"ignore={FTS_IGNORE_PATTERN}|strip_accents=1|lower=1"
+)
 
 _EXPECTED_DOCUMENT_COLS = {
     "document_id",
@@ -49,6 +61,14 @@ _EXPECTED_CHUNK_COLS = {
 
 class SchemaCompatibilityError(RuntimeError):
     """Raised when opening a pre-Phase-2 or incompatible DuckDB schema non-destructively."""
+
+
+class FTSUnavailableError(RuntimeError):
+    """Raised when DuckDB full-text search extension or index cannot be loaded or built."""
+
+
+class FTSStaleIndexError(FTSUnavailableError):
+    """Raised when keyword search refuses to read a missing or stale FTS index."""
 
 
 def _utc_now() -> datetime:
@@ -128,6 +148,12 @@ class Store:
 
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+
+        self._fts_extension_loaded = False
+        self._fts_verified_ready = False
+        self._fts_batch_depth = 0
+        self._fts_batch_mutated = False
+        self.fts_build_count = 0
 
         self.db = duckdb.connect(self.path)
         try:
@@ -234,6 +260,14 @@ class Store:
                 embedding_dimension INTEGER NOT NULL,
                 embedding FLOAT[{self.embedding_dimension}] NOT NULL,
                 PRIMARY KEY (chunk_id, embedding_model)
+            )
+            """
+        )
+        self.db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS fts_metadata (
+                key VARCHAR PRIMARY KEY,
+                value VARCHAR NOT NULL
             )
             """
         )
@@ -526,10 +560,14 @@ class Store:
             if _before_commit_hook is not None:
                 _before_commit_hook()
 
+            self._mark_fts_stale_in_tx()
             self.db.commit()
         except Exception:
+            self._fts_verified_ready = False
             self.db.rollback()
             raise
+
+        self._after_corpus_mutation()
 
     def replace_document_embeddings(
         self,
@@ -726,11 +764,15 @@ class Store:
             self.db.execute("DELETE FROM documents WHERE document_id = ?", [document_id])
             if _before_commit_hook is not None:
                 _before_commit_hook()
+            self._mark_fts_stale_in_tx()
             self.db.commit()
-            return True
         except Exception:
+            self._fts_verified_ready = False
             self.db.rollback()
             raise
+
+        self._after_corpus_mutation()
+        return True
 
     def check_integrity(
         self,
@@ -863,6 +905,226 @@ class Store:
                     resolved.append(matched_id)
 
         return resolved, warnings
+
+    def count_indexed_chunks(self, *, document_ids: list[str] | None = None) -> int:
+        """Count chunks belonging to retrieval-ready (``ingestion_status = 'indexed'``) docs."""
+        if document_ids is not None and len(document_ids) == 0:
+            return 0
+        params: list[object] = []
+        scope_sql = ""
+        if document_ids is not None:
+            placeholders = ", ".join(["?"] * len(document_ids))
+            scope_sql = f" AND d.document_id IN ({placeholders})"
+            params.extend(document_ids)
+        row = self.db.execute(
+            f"""
+            SELECT COUNT(*)
+            FROM chunks c
+            JOIN documents d ON d.document_id = c.document_id
+            WHERE d.ingestion_status = 'indexed'
+              {scope_sql}
+            """,
+            params,
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def has_fts_schema(self) -> bool:
+        """Return True iff the DuckDB FTS schema ``fts_main_chunks`` exists in this database."""
+        row = self.db.execute(
+            """
+            SELECT 1
+            FROM information_schema.tables
+            WHERE table_schema = 'fts_main_chunks' AND table_name = 'docs'
+            LIMIT 1
+            """
+        ).fetchone()
+        return row is not None
+
+    def _compute_chunks_fts_fingerprint(self) -> str:
+        """Compute a deterministic digest of active chunk rows and FTS tokenizer settings."""
+        rows = self.db.execute(
+            "SELECT chunk_id, content_hash FROM chunks ORDER BY chunk_id ASC"
+        ).fetchall()
+        hasher = hashlib.sha256()
+        hasher.update(FTS_TOKENIZER_SIGNATURE.encode("utf-8"))
+        hasher.update(b"\n")
+        for cid, chash in rows:
+            hasher.update(f"{cid}:{chash}\n".encode())
+        return hasher.hexdigest()
+
+    def _get_fts_meta(self, key: str) -> str | None:
+        row = self.db.execute(
+            "SELECT value FROM fts_metadata WHERE key = ?",
+            [key],
+        ).fetchone()
+        return None if row is None else str(row[0])
+
+    def _set_fts_meta(self, key: str, value: str) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO fts_metadata (key, value) VALUES (?, ?)",
+            [key, value],
+        )
+
+    def _mark_fts_stale_in_tx(self) -> None:
+        """Mark FTS metadata stale inside an active document mutation transaction."""
+        self._fts_verified_ready = False
+        self._set_fts_meta("status", "stale")
+
+    def invalidate_fts_index(self) -> None:
+        """Explicitly mark the FTS index stale so it cannot be queried without rebuilding."""
+        self._fts_verified_ready = False
+        self._set_fts_meta("status", "stale")
+
+    def is_fts_ready(self) -> bool:
+        """Return True iff ``fts_main_chunks`` exists and matches live ``chunks`` rows."""
+        if not self.has_fts_schema():
+            return False
+        if self._get_fts_meta("status") != "ready":
+            return False
+        recorded_fp = self._get_fts_meta("fingerprint")
+        if not recorded_fp:
+            return False
+        return recorded_fp == self._compute_chunks_fts_fingerprint()
+
+    def get_fts_state(self) -> dict[str, object]:
+        """Return diagnostic metadata describing current FTS index consistency."""
+        has_schema = self.has_fts_schema()
+        meta_status = self._get_fts_meta("status") or ("missing" if not has_schema else "unknown")
+        recorded_fp = self._get_fts_meta("fingerprint")
+        live_fp = self._compute_chunks_fts_fingerprint()
+        ready = has_schema and meta_status == "ready" and recorded_fp == live_fp
+        return {
+            "has_fts_schema": has_schema,
+            "recorded_status": meta_status,
+            "is_ready": ready,
+            "is_stale": not ready,
+            "fts_build_count": self.fts_build_count,
+            "tokenizer_signature": FTS_TOKENIZER_SIGNATURE,
+        }
+
+    def _ensure_fts_extension(self) -> None:
+        """Install (if missing locally) and load DuckDB's official ``fts`` extension once."""
+        if self._fts_extension_loaded:
+            return
+        try:
+            row = self.db.execute(
+                """
+                SELECT loaded, installed
+                FROM duckdb_extensions()
+                WHERE extension_name = 'fts'
+                """
+            ).fetchone()
+        except Exception as exc:
+            raise FTSUnavailableError(
+                f"Failed to query DuckDB extension registry for 'fts': {exc}"
+            ) from exc
+
+        if row is None:
+            raise FTSUnavailableError(
+                "DuckDB 'fts' extension is not available in this DuckDB build."
+            )
+
+        is_loaded, is_installed = bool(row[0]), bool(row[1])
+        try:
+            if not is_installed:
+                self.db.execute("INSTALL fts")
+            if not is_loaded:
+                self.db.execute("LOAD fts")
+        except Exception as exc:
+            raise FTSUnavailableError(
+                f"Failed to install or load DuckDB 'fts' extension: {exc}"
+            ) from exc
+
+        self._fts_extension_loaded = True
+
+    def rebuild_fts_index(self) -> float:
+        """Rebuild the DuckDB FTS index over ``chunks(chunk_id, text)`` and return elapsed ms."""
+        self._ensure_fts_extension()
+        self._fts_verified_ready = False
+        self._set_fts_meta("status", "stale")
+        t0 = time.perf_counter()
+        try:
+            self.db.execute(
+                f"""
+                PRAGMA create_fts_index(
+                    'chunks',
+                    'chunk_id',
+                    'text',
+                    stemmer = '{FTS_STEMMER}',
+                    stopwords = '{FTS_STOPWORDS}',
+                    ignore = '{FTS_IGNORE_PATTERN}',
+                    strip_accents = 1,
+                    lower = 1,
+                    overwrite = 1
+                )
+                """
+            )
+            live_fp = self._compute_chunks_fts_fingerprint()
+            self._set_fts_meta("fingerprint", live_fp)
+            self._set_fts_meta("tokenizer", FTS_TOKENIZER_SIGNATURE)
+            self._set_fts_meta("status", "ready")
+        except Exception as exc:
+            self._fts_verified_ready = False
+            with contextlib.suppress(Exception):
+                self._set_fts_meta("status", "stale")
+            raise FTSUnavailableError(f"Failed to build DuckDB FTS index: {exc}") from exc
+
+        self.fts_build_count += 1
+        self._fts_verified_ready = True
+        return (time.perf_counter() - t0) * 1000.0
+
+    def ensure_fts_index(self, *, auto_rebuild: bool = True) -> bool:
+        """Ensure the FTS extension is loaded and ``fts_main_chunks`` is current.
+
+        Returns True if the index was built/rebuilt, or False if an existing current index was
+        reused without rebuilding.
+        """
+        self._ensure_fts_extension()
+        if self._fts_verified_ready:
+            return False
+        if self.is_fts_ready():
+            self._fts_verified_ready = True
+            return False
+        if not auto_rebuild:
+            raise FTSStaleIndexError(
+                "DuckDB FTS index is missing or stale relative to current chunks; "
+                "refusing to return potentially obsolete keyword results."
+            )
+        self.rebuild_fts_index()
+        return True
+
+    def _after_corpus_mutation(self) -> None:
+        """Refresh an existing FTS index once after a committed corpus change (or batch-defer)."""
+        self._fts_verified_ready = False
+        if self._fts_batch_depth > 0:
+            self._fts_batch_mutated = True
+            return
+        if self.has_fts_schema():
+            try:
+                self.rebuild_fts_index()
+            except FTSUnavailableError as exc:
+                logger.warning("Deferred FTS index rebuild after mutation (marked stale): %s", exc)
+
+    @contextlib.contextmanager
+    def fts_batch(self) -> Iterator[None]:
+        """Coalesce FTS index rebuilds across a multi-document ingestion batch."""
+        if self._fts_batch_depth == 0:
+            self._fts_batch_mutated = False
+        self._fts_batch_depth += 1
+        try:
+            yield
+        finally:
+            self._fts_batch_depth -= 1
+            if self._fts_batch_depth == 0 and self._fts_batch_mutated:
+                self._fts_batch_mutated = False
+                if self.has_fts_schema():
+                    try:
+                        self.rebuild_fts_index()
+                    except FTSUnavailableError as exc:
+                        logger.warning(
+                            "Deferred FTS index rebuild after batch ingestion (marked stale): %s",
+                            exc,
+                        )
 
     def count_ready_chunks(
         self,
@@ -1034,8 +1296,78 @@ class Store:
                 section=str(r[7]),
                 score=float(r[8]),
                 score_type="cosine",
+                vector_score=float(r[8]),
+                vector_rank=rank,
             )
-            for r in rows
+            for rank, r in enumerate(rows, start=1)
+        ]
+
+    def bm25_search(
+        self,
+        query: str,
+        *,
+        keyword_top_k: int = 10,
+        document_ids: list[str] | None = None,
+        auto_rebuild: bool = True,
+    ) -> list[RetrievedChunk]:
+        """Execute parameterized DuckDB FTS Okapi BM25 search with pre-ranking scope filtering."""
+        if keyword_top_k <= 0:
+            raise ValueError(f"keyword_top_k must be positive, got {keyword_top_k}")
+        cleaned = query.strip()
+        if not cleaned:
+            return []
+        if document_ids is not None and len(document_ids) == 0:
+            return []
+
+        self.ensure_fts_index(auto_rebuild=auto_rebuild)
+        if self.count_indexed_chunks(document_ids=document_ids) == 0:
+            return []
+
+        params: list[object] = [cleaned]
+        scope_sql = ""
+        if document_ids is not None:
+            placeholders = ", ".join(["?"] * len(document_ids))
+            scope_sql = f" AND d.document_id IN ({placeholders})"
+            params.extend(document_ids)
+        params.append(keyword_top_k)
+
+        rows = self.db.execute(
+            f"""
+            WITH scored AS (
+                SELECT c.chunk_id, c.document_id, d.filename, c.chunk_index, c.text,
+                       c.page_start, c.page_end, c.section,
+                       fts_main_chunks.match_bm25(c.chunk_id, ?) AS score
+                FROM chunks c
+                JOIN documents d ON d.document_id = c.document_id
+                WHERE d.ingestion_status = 'indexed'
+                  {scope_sql}
+            )
+            SELECT chunk_id, document_id, filename, chunk_index, text,
+                   page_start, page_end, section, score
+            FROM scored
+            WHERE score IS NOT NULL
+            ORDER BY score DESC, chunk_id ASC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+
+        return [
+            RetrievedChunk(
+                chunk_id=str(r[0]),
+                document_id=str(r[1]),
+                filename=str(r[2]),
+                chunk_index=int(r[3]),
+                text=str(r[4]),
+                page_start=None if r[5] is None else int(r[5]),
+                page_end=None if r[6] is None else int(r[6]),
+                section=str(r[7]),
+                score=float(r[8]),
+                score_type="bm25",
+                bm25_score=float(r[8]),
+                bm25_rank=rank,
+            )
+            for rank, r in enumerate(rows, start=1)
         ]
 
     def encode(self, texts: list[str], query: bool = False) -> list[list[float]]:

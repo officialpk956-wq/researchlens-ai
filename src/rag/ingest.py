@@ -656,18 +656,19 @@ def ingest(
 ) -> list[IngestionResult]:
     """Ingest all supported documents (``.pdf``, ``.md``, ``.txt``) in ``folder``."""
     results: list[IngestionResult] = []
-    for path in sorted(folder.iterdir()):
-        if not path.is_file() or path.suffix.lower() not in SUPPORTED_EXTENSIONS:
-            continue
-        results.append(
-            ingest_file(
-                store,
-                path,
-                settings=settings,
-                tokenizer=tokenizer,
-                chunk_size=chunk_size,
-                chunk_overlap=chunk_overlap,
-                generate_embeddings=generate_embeddings,
+    with store.fts_batch():
+        for path in sorted(folder.iterdir()):
+            if not path.is_file() or path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                continue
+            results.append(
+                ingest_file(
+                    store,
+                    path,
+                    settings=settings,
+                    tokenizer=tokenizer,
+                    chunk_size=chunk_size,
+                    chunk_overlap=chunk_overlap,
+                    generate_embeddings=generate_embeddings,
+                )
             )
-        )
     return results

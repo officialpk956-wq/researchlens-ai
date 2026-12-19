@@ -246,6 +246,11 @@ class RetrievedChunk(BaseModel):
     section: str = ""
     score: float = Field(allow_inf_nan=False)
     score_type: ScoreType
+    vector_score: float | None = Field(default=None, allow_inf_nan=False)
+    bm25_score: float | None = Field(default=None, allow_inf_nan=False)
+    vector_rank: int | None = Field(default=None, ge=1)
+    bm25_rank: int | None = Field(default=None, ge=1)
+    fusion_score: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     quote: str | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
@@ -257,6 +262,14 @@ class RetrievedChunk(BaseModel):
                 raise ValueError("page_end must be greater than or equal to page_start")
         if self.score_type == "cosine" and not (-1.001 <= self.score <= 1.001):
             raise ValueError("cosine score must lie within [-1.001, 1.001]")
+        if self.vector_score is not None and not (-1.001 <= self.vector_score <= 1.001):
+            raise ValueError("vector_score must lie within [-1.001, 1.001]")
+        if self.score_type == "bm25" and self.score < 0.0:
+            raise ValueError("bm25 score must be non-negative")
+        if self.bm25_score is not None and self.bm25_score < 0.0:
+            raise ValueError("bm25_score must be non-negative")
+        if self.score_type == "rrf" and self.score <= 0.0:
+            raise ValueError("rrf score must be positive")
         if self.quote is not None and self.quote not in self.text:
             raise ValueError("quote must be a verbatim substring of text")
         return self
@@ -484,15 +497,19 @@ class EmbeddingModelIdentity(BaseModel):
 
 
 class RetrievalRequest(BaseModel):
-    """Validated input contract for scoped exact vector retrieval."""
+    """Validated input contract for scoped vector, BM25, or hybrid RRF retrieval."""
 
     model_config = ConfigDict(extra="forbid")
 
     query: str = Field(min_length=1)
+    retrieval_mode: Literal["vector", "bm25", "hybrid"] = "vector"
     document_ids: list[str] | None = None
     filenames: list[str] | None = None
     candidate_top_k: int = Field(default=10, gt=0)
+    keyword_top_k: int | None = Field(default=None, gt=0)
     final_top_k: int = Field(default=4, gt=0)
+    rrf_k: int = Field(default=60, gt=0)
+    allow_degraded_fallback: bool = False
 
     @field_validator("query")
     @classmethod
@@ -504,25 +521,37 @@ class RetrievalRequest(BaseModel):
 
     @model_validator(mode="after")
     def _validate_top_k(self) -> RetrievalRequest:
-        if self.final_top_k > self.candidate_top_k:
+        eff_kw_k = self.candidate_top_k if self.keyword_top_k is None else self.keyword_top_k
+        if self.retrieval_mode == "vector":
+            max_pool = self.candidate_top_k
+        elif self.retrieval_mode == "bm25":
+            max_pool = eff_kw_k
+        else:
+            max_pool = max(self.candidate_top_k, eff_kw_k)
+        if self.final_top_k > max_pool:
             raise ValueError(
-                f"final_top_k ({self.final_top_k}) cannot exceed "
-                f"candidate_top_k ({self.candidate_top_k})"
+                f"final_top_k ({self.final_top_k}) cannot exceed candidate_top_k ({max_pool})"
             )
         return self
 
 
 class RetrievalResult(BaseModel):
-    """Structured output returned by exact semantic vector retrieval."""
+    """Structured output returned by scoped vector, BM25, or hybrid RRF retrieval."""
 
     model_config = ConfigDict(extra="forbid")
 
     query: str
     status: RetrievalStatus
-    retrieval_mode: Literal["vector"] = "vector"
+    retrieval_mode: Literal["vector", "bm25", "hybrid"] = "vector"
+    requested_retrieval_mode: Literal["vector", "bm25", "hybrid"] | None = None
     embedding_model: str = Field(min_length=1)
     is_fixture_backend: bool = False
     resolved_document_ids: list[str] | None = None
+    vector_candidate_top_k: int | None = Field(default=None, gt=0)
+    keyword_candidate_top_k: int | None = Field(default=None, gt=0)
+    rrf_k: int | None = Field(default=None, gt=0)
+    vector_candidate_count: int = Field(default=0, ge=0)
+    keyword_candidate_count: int = Field(default=0, ge=0)
     candidates: list[RetrievedChunk] = Field(default_factory=list)
     selected_chunks: list[RetrievedChunk] = Field(default_factory=list)
     candidate_count: int = Field(default=0, ge=0)
@@ -567,6 +596,11 @@ class ValidatedCitation(BaseModel):
     section: str = ""
     score: float = Field(allow_inf_nan=False)
     score_type: ScoreType
+    vector_score: float | None = Field(default=None, allow_inf_nan=False)
+    bm25_score: float | None = Field(default=None, allow_inf_nan=False)
+    vector_rank: int | None = Field(default=None, ge=1)
+    bm25_rank: int | None = Field(default=None, ge=1)
+    fusion_score: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
     quote: str = Field(min_length=1)
     full_text: str = Field(min_length=1)
     display_excerpt: str = Field(min_length=1)
