@@ -241,3 +241,39 @@ Provide **Agno AgentOS** as the primary web control plane (serving the registere
 
 ### Conditions to Revisit
 Revisit if a future product requirement demands bespoke interactive document annotation, custom authentication/RBAC workflows, or domain-specific visual dashboards that exceed AgentOS's built-in control plane.
+
+---
+
+## ADR-009: Retain 350-token Vector Retrieval after Phase 7A
+
+### Decision and evidence
+
+Keep `RETRIEVAL_MODE=vector`, `CHUNK_SIZE=350`, and `CHUNK_OVERLAP=50`.
+Phase 7A implements BM25 and scoped reciprocal rank fusion as optional modes.
+The `c90b460` real-BGE comparison covers 250/350/450 tokens and all three modes,
+with 23 answerable queries, two unsupported queries, and 27 gold evidence units.
+At final k=4, vector recall is 0.9565 versus 0.8913 for BM25 and 0.9130 for
+hybrid. Hybrid improves MRR (0.8913 versus 0.8804) but loses recall; BM25
+reduces multi-document coverage from 1.0 to 0.75. All sizes produce 24 chunks
+and identical quality metrics. No candidate justifies replacing the baseline.
+
+### Trade-offs and limits
+
+Vector still misses R13 (`MARGIN_M`) at final k=4. Hybrid brings the relevant
+candidate to rank 5 but does not resolve that miss. Both unsupported queries
+return candidates in every mode, so validated evidence remains mandatory.
+BM25 and hybrid require FTS index lifecycle maintenance and an available
+DuckDB extension; pure vector retrieval does not.
+
+The benchmark is a small reused development set. Its recall is macro-averaged
+per query; the declared `1/27` evidence-unit threshold is not equivalent to a
+single evidence-unit gain in that macro metric. Clarify that criterion before
+any future promotion. See [Phase 7A](phase7a_retrieval.md) for artifact hashes,
+all nine configurations, telemetry investigation, and verification evidence.
+
+### Conditions to revisit
+
+Use a larger held-out corpus with passages long enough to exercise chunk-size
+boundaries, define a consistent promotion metric in advance, and demonstrate
+better recall without scope/evidence regressions. Measure repeated latency
+under controlled conditions before making performance claims.

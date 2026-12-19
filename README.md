@@ -4,6 +4,13 @@ Ask document questions, inspect verbatim evidence, and perform grounded calculat
 
 ## Run from Windows cmd.exe
 
+Phase 7A adds scoped DuckDB BM25 and hybrid reciprocal rank fusion plus a
+nine-configuration retrieval benchmark. The default remains **vector retrieval
+with 350-token chunks and 50-token overlap**. See
+[Phase 7A results, telemetry investigation, and verification](docs/phase7a_retrieval.md)
+for the evidence, limitations, and local reproduction commands. Existing reports
+in `eval/results/` are preserved; use a fresh output directory for a rerun.
+
 Use Python 3.11+, authenticated google-colab-cli and a Colab session named agno-rag. Rotate any exposed credential. Put OPENROUTER_API_KEY in the remote environment or Colab Secrets with notebook access enabled. Never put it in a file being synced. The default model is openrouter/free. Live questions and retrieved sentences go to OpenRouter. Use only non-sensitive documents.
 
     cd /d D:\Assignment
