@@ -15,7 +15,7 @@ from collections.abc import Callable
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from src.config import Settings, get_settings
+from src.config import RetrievalMode, Settings, get_settings
 from src.rag.embeddings import EmbeddingService
 from src.rag.retrieve import retrieve
 from src.rag.store import Store
@@ -102,11 +102,17 @@ def search_documents(
     allowed_document_ids: list[str] | None = None,
     max_top_k: int | None = None,
     candidate_top_k: int | None = None,
+    keyword_top_k: int | None = None,
+    retrieval_mode: RetrievalMode | None = None,
+    rrf_k: int | None = None,
+    allow_degraded_fallback: bool = False,
     settings: Settings | None = None,
 ) -> RetrievalResult:
-    """Execute scoped semantic document search enforcing application permissions and limits."""
+    """Execute scoped document search enforcing application permissions and top-k limits."""
     cfg = settings or store.settings or get_settings()
     identity = embedding_service.get_model_identity()
+    eff_mode = cfg.retrieval_mode if retrieval_mode is None else retrieval_mode
+    eff_rrf_k = cfg.rrf_k if rrf_k is None else rrf_k
 
     eff_max_k = cfg.final_top_k if max_top_k is None else max_top_k
     if eff_max_k <= 0:
@@ -117,6 +123,8 @@ def search_documents(
         return RetrievalResult(
             query=request.query,
             status="error",
+            retrieval_mode=eff_mode,
+            requested_retrieval_mode=eff_mode,
             embedding_model=identity.storage_model_id,
             is_fixture_backend=identity.is_fixture,
             warnings=[
@@ -125,12 +133,15 @@ def search_documents(
         )
 
     eff_cand_k = max(eff_final_k, cfg.vector_top_k if candidate_top_k is None else candidate_top_k)
+    eff_kw_k = max(eff_final_k, cfg.keyword_top_k if keyword_top_k is None else keyword_top_k)
 
     # Check empty KB before scope resolution for an accurate status.
     if not store.list_documents():
         return RetrievalResult(
             query=request.query,
             status="empty_knowledge_base",
+            retrieval_mode=eff_mode,
+            requested_retrieval_mode=eff_mode,
             embedding_model=identity.storage_model_id,
             is_fixture_backend=identity.is_fixture,
             warnings=["Knowledge base contains no indexed documents."],
@@ -147,6 +158,8 @@ def search_documents(
         return RetrievalResult(
             query=request.query,
             status="empty_scope",
+            retrieval_mode=eff_mode,
+            requested_retrieval_mode=eff_mode,
             embedding_model=identity.storage_model_id,
             is_fixture_backend=identity.is_fixture,
             resolved_document_ids=[],
@@ -158,9 +171,13 @@ def search_documents(
 
     retrieval_req = RetrievalRequest(
         query=request.query,
+        retrieval_mode=eff_mode,
         document_ids=effective_ids,
         candidate_top_k=eff_cand_k,
+        keyword_top_k=eff_kw_k,
         final_top_k=eff_final_k,
+        rrf_k=eff_rrf_k,
+        allow_degraded_fallback=allow_degraded_fallback,
     )
     result = retrieve(store, retrieval_req, embedding_service)
     if scope_warnings:

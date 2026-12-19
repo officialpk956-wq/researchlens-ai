@@ -778,6 +778,11 @@ def validate_citations(
                 section=db_section,
                 score=chunk.score,
                 score_type=chunk.score_type,
+                vector_score=chunk.vector_score,
+                bm25_score=chunk.bm25_score,
+                vector_rank=chunk.vector_rank,
+                bm25_rank=chunk.bm25_rank,
+                fusion_score=chunk.fusion_score,
                 quote=quote,
                 full_text=db_text,
                 display_excerpt=_build_display_excerpt(db_text, quote, max_display_chars),
@@ -1085,6 +1090,11 @@ def _citations_to_retrieved_chunks(citations: list[ValidatedCitation]) -> list[R
             section=c.section,
             score=c.score,
             score_type=c.score_type,
+            vector_score=c.vector_score,
+            bm25_score=c.bm25_score,
+            vector_rank=c.vector_rank,
+            bm25_rank=c.bm25_rank,
+            fusion_score=c.fusion_score,
             quote=c.quote,
         )
         for c in citations

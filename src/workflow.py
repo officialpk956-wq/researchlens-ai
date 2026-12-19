@@ -563,6 +563,10 @@ def build_workflow(
                 allowed_document_ids=ctx.effective_scope,
                 max_top_k=cfg.final_top_k,
                 candidate_top_k=cfg.vector_top_k,
+                keyword_top_k=cfg.keyword_top_k,
+                retrieval_mode=cfg.retrieval_mode,
+                rrf_k=cfg.rrf_k,
+                allow_degraded_fallback=(cfg.retrieval_mode == "hybrid"),
                 settings=cfg,
             )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -573,8 +577,8 @@ def build_workflow(
                     success=res.status == "ok",
                     latency_ms=elapsed_ms,
                     summary=(
-                        f"status={res.status}, selected={res.selected_count}, "
-                        f"backend={res.embedding_model}"
+                        f"status={res.status}, mode={res.retrieval_mode}, "
+                        f"selected={res.selected_count}, backend={res.embedding_model}"
                     ),
                     error_code=None if res.status == "ok" else res.status.upper(),
                 )
@@ -1017,7 +1021,12 @@ def build_workflow(
             route = ctx.routing_decision.route if ctx.routing_decision else QueryRoute.CLARIFICATION
             agents_used = ctx.agents_used or ["CoordinatorAgent"]
             agent_label = " -> ".join(agents_used)
-            retrieval_path: RetrievalPath = "vector" if ctx.retrieval_attempts > 0 else "none"
+            if ctx.retrieval_attempts > 0 and ctx.latest_retrieval is not None:
+                retrieval_path: RetrievalPath = ctx.latest_retrieval.retrieval_mode
+            elif ctx.retrieval_attempts > 0:
+                retrieval_path = cfg.retrieval_mode
+            else:
+                retrieval_path = "none"
 
             metrics = ExecutionMetrics(
                 run_id=ctx.run_id,
