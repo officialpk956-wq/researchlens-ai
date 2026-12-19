@@ -45,7 +45,8 @@ _NUMERIC_TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?<!\d[.,])"
     r"(?P<num>[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
     r"(?![A-Za-z0-9_]|[.,]\d)"
-    r"(?:\s*(?P<unit>percentage\s+points|%|percent|pp|ms|milliseconds|seconds|sec|s|samples|records|epochs)\b|"
+    r"(?:\s+(?:(?:training|train|test|testing|validation|val|held-out|total)\s+)?"
+    r"(?P<unit>percentage\s+points|percent|pp|ms|milliseconds|seconds|sec|s|samples|records|epochs)\b|"
     r"(?P<pct>%))?",
     re.IGNORECASE,
 )
@@ -273,13 +274,25 @@ def _split_clauses_with_spans(text: str) -> list[tuple[int, int, str]]:
 
 
 def _split_compound_numeric_subclauses(clause: str) -> list[str]:
-    """Split '90% accuracy and 85% precision' into local sub-clauses when each part has a number.
+    """Split compound numeric sentences into local subclauses when every part has a number.
 
-    Intentionally does NOT split 'respectively' constructions so they are flagged as ambiguous.
+    Handles 'and', comma lists (including Oxford comma ', and'), and comparative conjunctions
+    ('compared with/to', 'versus', 'vs', 'while', 'whereas'). Intentionally does NOT split
+    'respectively' constructions so they are flagged as ambiguous rather than guessed.
     """
     if re.search(r"\brespectively\b", clause, re.IGNORECASE):
         return [clause]
-    parts = [p.strip() for p in re.split(r"\s+\band\b\s+|,\s+", clause) if p.strip()]
+    parts = [
+        p.strip()
+        for p in re.split(
+            r"(?:,\s+\band\b\s+|\s+\band\b\s+|,\s+"
+            r"|\s+\bcompared\s+(?:with|to)\b\s+|\s+\bversus\b\s+"
+            r"|\s+\bvs\.?\b\s+|\s+\bwhile\b\s+|\s+\bwhereas\b\s+)",
+            clause,
+            flags=re.IGNORECASE,
+        )
+        if p.strip()
+    ]
     if len(parts) >= 2 and all(_extract_numeric_mentions(p) for p in parts):
         return parts
     return [clause]
@@ -928,10 +941,17 @@ def verify_answer_numerical_grounding(
                 )
                 continue
 
-            sub_metrics = extract_metric_identities(sub) or extract_metric_identities(clause)
+            # Inherit parent metric/qualifier ONLY when the parent clause is unambiguous (size 1).
+            parent_metrics = extract_metric_identities(clause)
+            sub_metrics = extract_metric_identities(sub) or (
+                parent_metrics if len(parent_metrics) == 1 else set()
+            )
             sub_quals = extract_qualifiers(sub)
             parent_quals = extract_qualifiers(clause)
-            merged_quals = [sq or pq for sq, pq in zip(sub_quals, parent_quals, strict=True)]
+            merged_quals = [
+                sq or (pq if len(pq) == 1 else set())
+                for sq, pq in zip(sub_quals, parent_quals, strict=True)
+            ]
 
             for target_val, target_unit, raw_match in mentions:
                 supported = False
@@ -941,7 +961,7 @@ def verify_answer_numerical_grounding(
                     if not any(v == target_val and u == target_unit for v, u, _ in quote_mentions):
                         continue
 
-                    # Recover trusted surrounding clause(s) for cit.quote in cit.full_text
+                    # Recover trusted surrounding clause(s) for cit.quote in cit.full_text.
                     occurrences = _recover_trusted_clauses(cit.full_text, cit.quote)
                     trusted_clauses = [
                         c
@@ -954,18 +974,51 @@ def verify_answer_numerical_grounding(
                     ] or [cit.quote]
 
                     for t_clause in trusted_clauses:
-                        t_metrics = extract_metric_identities(t_clause)
-                        if sub_metrics and t_metrics and sub_metrics.isdisjoint(t_metrics):
+                        # Conservative abstain on paired 'respectively' constructions.
+                        if (
+                            re.search(r"\brespectively\b", t_clause, re.IGNORECASE)
+                            and len(_extract_numeric_mentions(t_clause)) >= 2
+                        ):
                             continue
-                        t_quals = extract_qualifiers(t_clause)
-                        qual_conflict = any(
-                            req_q and t_q and req_q.isdisjoint(t_q)
-                            for req_q, t_q in zip(merged_quals, t_quals, strict=True)
-                        )
-                        if qual_conflict:
-                            continue
-                        supported = True
-                        break
+
+                        t_parent_metrics = extract_metric_identities(t_clause)
+                        t_subclauses = _split_compound_numeric_subclauses(t_clause)
+                        matching_t_subs = [
+                            ts
+                            for ts in t_subclauses
+                            if any(
+                                v == target_val and u == target_unit
+                                for v, u, _ in _extract_numeric_mentions(ts)
+                            )
+                        ]
+                        for t_sub in matching_t_subs:
+                            t_metrics = extract_metric_identities(t_sub) or (
+                                t_parent_metrics if len(t_parent_metrics) == 1 else set()
+                            )
+                            if sub_metrics and t_metrics:
+                                if sub_metrics.isdisjoint(t_metrics):
+                                    continue
+                                if len(t_metrics) > 1 and (t_metrics - sub_metrics):
+                                    continue
+
+                            t_quals = extract_qualifiers(t_sub)
+                            qual_conflict = False
+                            for req_q, t_q in zip(merged_quals, t_quals, strict=True):
+                                if not req_q:
+                                    continue
+                                if t_q and req_q.isdisjoint(t_q):
+                                    qual_conflict = True
+                                    break
+                                if len(t_q) > 1 and (t_q - req_q):
+                                    qual_conflict = True
+                                    break
+                            if qual_conflict:
+                                continue
+
+                            supported = True
+                            break
+                        if supported:
+                            break
                     if supported:
                         break
 

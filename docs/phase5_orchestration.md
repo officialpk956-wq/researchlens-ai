@@ -193,3 +193,24 @@ An independent audit of commit `e9bcbac` identified three correctness/accounting
 - All Agno `Agent` and `Workflow` instances in production and test code explicitly configure `telemetry=False`.
 - Conclusion: The `dc.services.visualstudio.com` request observed in the external audit environment originates from host/IDE-level Microsoft Visual Studio / VS Code telemetry, not from ResearchLens AI or its Python dependencies.
 
+---
+
+## 11. Compound Numerical Association Grounding (Final Phase 5 Correction)
+
+An independent audit of commit `aeae696` reproduced two compound-sentence grounding failures through the native Agno Workflow with `facts=[]`:
+- **Failure A (Swapped metrics):** Source `"The model achieved 90% accuracy and 85% precision."` accepted candidate answer `"The model achieved 85% accuracy and 90% precision."`.
+- **Failure B (Swapped splits):** Source `"Training accuracy was 95% and test accuracy was 80%."` accepted candidate answer `"Test accuracy was 95%."`.
+
+### Root Cause
+`verify_answer_numerical_grounding()` split the **candidate answer** into local numeric subclauses via `_split_compound_numeric_subclauses()`, but extracted metrics and qualifiers from the **unsplit trusted source clause** `t_clause`. As a result, a compound source sentence collapsed into bags (`metrics={'accuracy', 'precision'}`, `splits={'train', 'test'}`), allowing any overlapping metric or qualifier to match any number in the same sentence.
+
+### Presence vs Association & Corrected Strategy
+Numerical **presence** (that `85%` and `90%` both appear in the citation) does not prove numerical **association** (which metric or split owns each number). The fix applies symmetric segmentation:
+1. `_split_compound_numeric_subclauses()` now segments both answer clauses and recovered trusted source clauses on `and`, comma lists (including Oxford `, and`), and comparative conjunctions (`compared with/to`, `versus`, `vs`, `while`, `whereas`) whenever every segment contains a numeric mention.
+2. Parent-clause metrics/qualifiers are inherited into a subclause **only** when unambiguous (cardinality 1).
+3. If an indivisible trusted subclause still contains conflicting metrics/qualifiers or a paired `"respectively"` construction, verification conservatively rejects the draft and falls back to `build_verified_evidence_answer()` (rendering the trusted verbatim citation with an omission note while never preserving the swapped claim in the answer body).
+
+### Remaining Limitations
+- Deterministic segmentation covers standard conjunctions and comparative clauses; deeply nested natural-language prose or coreference across distant sentences conservatively falls back to verbatim cited evidence rather than guessing.
+
+

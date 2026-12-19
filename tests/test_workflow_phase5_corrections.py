@@ -20,11 +20,17 @@ from src.agents.provider import (
     run_agent_for_schema,
 )
 from src.config import Settings
+from src.evidence import verify_answer_numerical_grounding
 from src.rag.chunking import DeterministicTestTokenizer
 from src.rag.embeddings import OfflineHashEmbeddingService
 from src.rag.ingest import ingest_file
 from src.rag.store import Store
-from src.schemas import GeneralAnswerOutput, QueryRoute, RoutingDecision
+from src.schemas import (
+    GeneralAnswerOutput,
+    QueryRoute,
+    RoutingDecision,
+    ValidatedCitation,
+)
 from src.workflow import build_workflow, run_query
 from tests.agno_test_helpers import (
     first_chunk_id,
@@ -749,3 +755,351 @@ def test_defect_c_actual_http_request_accounting_all_nine_scenarios() -> None:
     assert len(reqs9) == 3 == t9.llm_call_count
     assert t9.provider_retry_count == 1
     assert t9.repair_count == 1
+
+
+def test_reproduce_compound_swapped_metrics_and_splits(tmp_path: Path) -> None:
+    """Reproduces audited Failures A (swapped metrics) and B (swapped splits) via Agno Workflow."""
+    store = Store(str(tmp_path / "compound_repro.duckdb"), load_embedding_model=False)
+    embedder = OfflineHashEmbeddingService(embedding_dimension=384)
+    tok = DeterministicTestTokenizer()
+    try:
+        p_a = tmp_path / "metrics_compound.md"
+        p_a.write_text(
+            "# Results\n\nThe model achieved 90% accuracy and 85% precision.\n",
+            encoding="utf-8",
+        )
+        p_b = tmp_path / "splits_compound.md"
+        p_b.write_text(
+            "# Splits\n\nTraining accuracy was 95% and test accuracy was 80%.\n",
+            encoding="utf-8",
+        )
+        ra = ingest_file(store, p_a, tokenizer=tok, generate_embeddings=False)
+        rb = ingest_file(store, p_b, tokenizer=tok, generate_embeddings=False)
+        assert ra.document_id is not None and rb.document_id is not None
+        store.embed_pending_documents(embedder)
+
+        cid_a = first_chunk_id(store, ra.document_id)
+        cid_b = first_chunk_id(store, rb.document_id)
+
+        # FAILURE A: swapped accuracy (85%) and precision (90%) with facts=[]
+        resp_a = _run_doc_case(
+            store,
+            embedder,
+            "What accuracy and precision did the model achieve?",
+            [ra.document_id],
+            {
+                "sufficient_evidence": True,
+                "answer": "The model achieved 85% accuracy and 90% precision.",
+                "citations": [
+                    {
+                        "chunk_id": cid_a,
+                        "quote": "The model achieved 90% accuracy and 85% precision.",
+                    }
+                ],
+                "facts": [],
+            },
+        )
+        body_a = resp_a.answer.split("\nEvidence:")[0]
+        assert "85% accuracy" not in body_a
+        assert "90% precision" not in body_a
+
+        # FAILURE B: swapped split ('Test accuracy was 95%.') with facts=[]
+        resp_b = _run_doc_case(
+            store,
+            embedder,
+            "What test accuracy was achieved?",
+            [rb.document_id],
+            {
+                "sufficient_evidence": True,
+                "answer": "Test accuracy was 95%.",
+                "citations": [
+                    {
+                        "chunk_id": cid_b,
+                        "quote": "Training accuracy was 95% and test accuracy was 80%.",
+                    }
+                ],
+                "facts": [],
+            },
+        )
+        body_b = resp_b.answer.split("\nEvidence:")[0]
+        assert "Test accuracy was 95%" not in body_b
+    finally:
+        store.close()
+
+
+def _make_cit(quote: str, full_text: str | None = None) -> ValidatedCitation:
+    return ValidatedCitation(
+        label="[C1]",
+        chunk_id="chunk_1",
+        document_id="doc_1",
+        filename="report.md",
+        chunk_index=0,
+        page_start=None,
+        page_end=None,
+        section="Results",
+        score=0.92,
+        score_type="cosine",
+        quote=quote,
+        full_text=full_text or quote,
+        display_excerpt=quote,
+    )
+
+
+@pytest.mark.parametrize(
+    ("case_id", "source_sentence", "bad_answer", "forbidden_substring"),
+    [
+        (
+            "case1_swapped_metrics",
+            "The model achieved 90% accuracy and 85% precision.",
+            "The model achieved 85% accuracy and 90% precision.",
+            "85% accuracy",
+        ),
+        (
+            "case2_swapped_splits",
+            "Training accuracy was 95% and test accuracy was 80%.",
+            "Test accuracy was 95%.",
+            "Test accuracy was 95%",
+        ),
+        (
+            "case3_swapped_roles",
+            "Baseline accuracy was 72% and proposed accuracy was 81%.",
+            "Baseline accuracy was 81%.",
+            "Baseline accuracy was 81%",
+        ),
+        (
+            "case4_swapped_stats",
+            "Mean latency was 120 ms and median latency was 95 ms.",
+            "Mean latency was 95 ms.",
+            "Mean latency was 95 ms",
+        ),
+        (
+            "case5_three_way_metrics",
+            "Precision was 92%, recall was 87%, and accuracy was 90%.",
+            "Recall was 92%.",
+            "Recall was 92%",
+        ),
+        (
+            "case6_swapped_sample_splits",
+            "The experiment used 1,000 training samples and 200 test samples.",
+            "The experiment used 1,000 test samples.",
+            "1,000 test samples",
+        ),
+        (
+            "case7_compared_with_roles",
+            "The proposed algorithm achieved 91% accuracy compared with the baseline's 84%.",
+            "The proposed algorithm achieved 84% accuracy.",
+            "proposed algorithm achieved 84%",
+        ),
+        (
+            "case8_unseen_numbers",
+            "Validation recall was 63% while test recall was 77%.",
+            "Test recall was 63%.",
+            "Test recall was 63%",
+        ),
+    ],
+)
+def test_compound_negative_matrix_direct_and_workflow(
+    tmp_path: Path,
+    case_id: str,
+    source_sentence: str,
+    bad_answer: str,
+    forbidden_substring: str,
+) -> None:
+    """Verify all 8 negative compound association cases at both direct and Agno workflow levels."""
+    # 1. Direct verify_answer_numerical_grounding() check
+    ok, violations = verify_answer_numerical_grounding(bad_answer, [_make_cit(source_sentence)])
+    assert ok is False, f"{case_id}: expected rejection for {bad_answer!r}"
+    assert violations
+
+    # 2. Full native Agno Workflow check with isolated DuckDB (facts=[])
+    store = Store(str(tmp_path / f"{case_id}.duckdb"), load_embedding_model=False)
+    embedder = OfflineHashEmbeddingService(embedding_dimension=384)
+    tok = DeterministicTestTokenizer()
+    try:
+        doc = tmp_path / f"{case_id}.md"
+        doc.write_text(f"# Study\n\n{source_sentence}\n", encoding="utf-8")
+        r = ingest_file(store, doc, tokenizer=tok, generate_embeddings=False)
+        assert r.document_id is not None
+        store.embed_pending_documents(embedder)
+        cid = first_chunk_id(store, r.document_id)
+
+        resp = _run_doc_case(
+            store,
+            embedder,
+            f"Report the metric from {case_id}",
+            [r.document_id],
+            {
+                "sufficient_evidence": True,
+                "answer": bad_answer,
+                "citations": [{"chunk_id": cid, "quote": source_sentence}],
+                "facts": [],
+            },
+        )
+        answer_body = resp.answer.split("\nEvidence:")[0]
+        assert forbidden_substring.lower() not in answer_body.lower()
+        assert "Evidence:" in resp.answer
+        assert source_sentence in resp.answer
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("source_sentence", "good_answer"),
+    [
+        (
+            "The model achieved 90% accuracy and 85% precision.",
+            "Accuracy was 90% and precision was 85% [C1].",
+        ),
+        (
+            "Training accuracy was 95% and test accuracy was 80%.",
+            "Training accuracy was 95% [C1].",
+        ),
+        (
+            "Training accuracy was 95% and test accuracy was 80%.",
+            "Test accuracy was 80% [C1].",
+        ),
+        (
+            "Baseline accuracy was 72% and proposed accuracy was 81%.",
+            "Baseline accuracy was 72% [C1].",
+        ),
+        (
+            "Baseline accuracy was 72% and proposed accuracy was 81%.",
+            "Proposed accuracy was 81% [C1].",
+        ),
+        (
+            "Mean latency was 120 ms and median latency was 95 ms.",
+            "Mean latency was 120 ms [C1].",
+        ),
+        (
+            "Mean latency was 120 ms and median latency was 95 ms.",
+            "Median latency was 95 ms [C1].",
+        ),
+        (
+            "Precision was 92%, recall was 87%, and accuracy was 90%.",
+            "Precision was 92% [C1].",
+        ),
+        (
+            "Precision was 92%, recall was 87%, and accuracy was 90%.",
+            "Recall was 87% [C1].",
+        ),
+        (
+            "The experiment used 1,000 training samples and 200 test samples.",
+            "Training sample count was 1,000 samples [C1].",
+        ),
+        (
+            "The experiment used 1,000 training samples and 200 test samples.",
+            "Test sample count was 200 samples [C1].",
+        ),
+    ],
+)
+def test_compound_positive_matrix_direct_and_workflow(
+    tmp_path: Path,
+    source_sentence: str,
+    good_answer: str,
+) -> None:
+    """Verify legitimate compound answers are preserved without false rejections."""
+    ok, violations = verify_answer_numerical_grounding(good_answer, [_make_cit(source_sentence)])
+    assert ok is True, f"Unexpected rejection for {good_answer!r}: {violations}"
+
+    store = Store(str(tmp_path / "pos.duckdb"), load_embedding_model=False)
+    embedder = OfflineHashEmbeddingService(embedding_dimension=384)
+    tok = DeterministicTestTokenizer()
+    try:
+        doc = tmp_path / "pos.md"
+        doc.write_text(f"# Study\n\n{source_sentence}\n", encoding="utf-8")
+        r = ingest_file(store, doc, tokenizer=tok, generate_embeddings=False)
+        assert r.document_id is not None
+        store.embed_pending_documents(embedder)
+        cid = first_chunk_id(store, r.document_id)
+
+        resp = _run_doc_case(
+            store,
+            embedder,
+            "Summarize the reported metric.",
+            [r.document_id],
+            {
+                "sufficient_evidence": True,
+                "answer": good_answer,
+                "citations": [{"chunk_id": cid, "quote": source_sentence}],
+                "facts": [],
+            },
+        )
+        answer_body = resp.answer.split("\nEvidence:")[0]
+        assert resp.status == "answered"
+        assert good_answer in answer_body
+        assert "omitted" not in answer_body
+    finally:
+        store.close()
+
+
+def test_compound_explicit_facts_and_appended_unsupported_fact(tmp_path: Path) -> None:
+    """Verify explicit ExtractedFact path and rejection of appended unsupported claim."""
+    store = Store(str(tmp_path / "explicit.duckdb"), load_embedding_model=False)
+    embedder = OfflineHashEmbeddingService(embedding_dimension=384)
+    tok = DeterministicTestTokenizer()
+    try:
+        src = "The model achieved 90% accuracy and 85% precision."
+        doc = tmp_path / "explicit.md"
+        doc.write_text(f"# Study\n\n{src}\n", encoding="utf-8")
+        r = ingest_file(store, doc, tokenizer=tok, generate_embeddings=False)
+        assert r.document_id is not None
+        store.embed_pending_documents(embedder)
+        cid = first_chunk_id(store, r.document_id)
+
+        # Valid explicit facts + valid answer -> preserved
+        ok_resp = _run_doc_case(
+            store,
+            embedder,
+            "What accuracy and precision were achieved?",
+            [r.document_id],
+            {
+                "sufficient_evidence": True,
+                "answer": "In EXP-SYN-01 (Section 2), accuracy was 90% and precision was 85% [C1].",
+                "citations": [{"chunk_id": cid, "quote": src}],
+                "facts": [
+                    {
+                        "name": "accuracy",
+                        "value": 90,
+                        "unit": "%",
+                        "source_chunk": cid,
+                        "quote": src,
+                    },
+                    {
+                        "name": "precision",
+                        "value": 85,
+                        "unit": "%",
+                        "source_chunk": cid,
+                        "quote": src,
+                    },
+                ],
+            },
+        )
+        assert ok_resp.status == "answered"
+        assert "accuracy was 90% and precision was 85%" in ok_resp.answer.split("\nEvidence:")[0]
+
+        # Valid fact + unsupported appended recall 99% -> 99% MUST NOT survive in answer body
+        bad_resp = _run_doc_case(
+            store,
+            embedder,
+            "What metrics were achieved?",
+            [r.document_id],
+            {
+                "sufficient_evidence": True,
+                "answer": "Accuracy was 90% and recall was 99%.",
+                "citations": [{"chunk_id": cid, "quote": src}],
+                "facts": [
+                    {
+                        "name": "accuracy",
+                        "value": 90,
+                        "unit": "%",
+                        "source_chunk": cid,
+                        "quote": src,
+                    }
+                ],
+            },
+        )
+        body_bad = bad_resp.answer.split("\nEvidence:")[0]
+        assert "99%" not in body_bad
+        assert "90% accuracy" in body_bad
+    finally:
+        store.close()
