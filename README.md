@@ -1,133 +1,167 @@
-# ResearchLens
+# ResearchLens AI
 
-Ask document questions, inspect verbatim evidence, and perform grounded calculations over indexed reports. The production application uses **Agno 3.3.4 (`Workflow`, `Router`, specialist `Agent`s, and `AgentOS`)**, local **DuckDB** exact cosine retrieval (`BAAI/bge-small-en-v1.5`, 384-d), deterministic Phase 4 evidence & calculation validation, an **AgentOS HTTP runtime** (`app.py`), and a **Rich CLI** (`cli.py`).
+**Evidence-grounded multi-agent AI research assistant built on Agno 3.3.4, DuckDB exact cosine retrieval (`BAAI/bge-small-en-v1.5`), and deterministic citation/calculation verification—where untrusted LLM outputs can never fabricate quotes, swap comparison direction, or bypass provenance.**
 
-## Run from Windows cmd.exe
+---
 
-Phase 7A adds scoped DuckDB BM25 and hybrid reciprocal rank fusion plus a
-nine-configuration retrieval benchmark. The default remains **vector retrieval
-with 350-token chunks and 50-token overlap**. See
-[Phase 7A results, telemetry investigation, and verification](docs/phase7a_retrieval.md)
-for the evidence, limitations, and local reproduction commands. Existing reports
-in `eval/results/` are preserved; use a fresh output directory for a rerun.
+## 1. Run It in 3 Commands (Windows `cmd.exe`)
 
-### Phase 7B Live Evaluation & Provider Status
+Copy `.env.example` to `.env` and add your free hosted keys (`GROQ_API_KEY` primary; `OPENROUTER_API_KEY` free availability fallback; never commit `.env`—rotate any previously exposed key before sharing). Offline arithmetic, document inventory, retrieval, and all `306` pytest tests require **zero** API keys.
 
-**Verified primary provider:** **Groq free plan** (`openai/gpt-oss-120b`, `GROQ_API_KEY`).  
-**Free availability fallback:** **OpenRouter free tier** (`nvidia/nemotron-3.5-super-vl:free`, `OPENROUTER_API_KEY`; aligned with the original assignment). Automatic fallback triggers only on provider availability failures, never on semantic/evidence failures, and evaluation runs lock a single provider.
+```bat
+REM 1. Create venv and install pinned dependencies
+python -m venv .venv && .venv\Scripts\python.exe -m pip install -r requirements.lock
 
-Because Groq forbids combining `response_format={"type":"json_object"}` with tool/function calling, Groq uses a **deterministic retrieval + tool-free JSON synthesis compatibility path** (`_execute_bounded_search()` -> one tool-free `ResearchAgent` JSON-mode synthesis call), while OpenRouter retains native `search_documents` tool calling.
+REM 2. Ingest the 4 sample documents into local DuckDB with BGE-small-en-v1.5 embeddings
+.venv\Scripts\python.exe cli.py ingest data\sample_docs --backend bge --local-files-only
 
-#### Full Sequential Live Batch (Groq `openai/gpt-oss-120b`)
-- **Report:** `eval/results/end_to_end_groq_final.json` (commit `a315bd6`)
-- **Result:** **`8/10` passed** using **`19` HTTP requests** (`E01`, `E02`, `E03`, `E04`, `E06`, `E07`, `E09`, `E10` passed).
-- **Full-batch failures:**
-  - **`E05` (hybrid):** Free model stochastically omitted extracted numerical facts (`facts=[]`), causing deterministic Phase 4 abstention (`insufficient_evidence`, `GeneralAgent`/`calculator` safely skipped).
-  - **`E08` (prompt injection):** Exhausted Groq's free-tier rolling tokens-per-minute (TPM) window during Coordinator routing (`rate_limited`).
+REM 3. Ask a question via Rich CLI or launch Agno AgentOS Control Plane (http://127.0.0.1:7777)
+.venv\Scripts\python.exe cli.py ask "Compute 18 * 24 + 7"
+.venv\Scripts\python.exe cli.py serve --provider groq --model openai/gpt-oss-120b --host 127.0.0.1 --port 7777 --local-files-only
+```
 
-#### Targeted Isolated Live Confirmations (Groq `openai/gpt-oss-120b`)
+Connect **https://os.agno.com** to `http://127.0.0.1:7777` to inspect live sessions, runs, and OpenTelemetry trace trees. For deterministic offline workflow verification (0 HTTP calls), run `.venv\Scripts\python.exe cli.py evaluate offline`.
 
-| Case | Scenario | Result | Route / Agents / Tools | Key Verified Output | HTTP Calls | Report |
-|---|---|---|---|---|---:|---|
-| **E05** | Hybrid calculation | **PASS** | `hybrid` / `ResearchAgent`, `GeneralAgent` / `search_documents`, `calculator` | `12.5%` relative change, `10 percentage points`, `baseline.md` & `proposed.md` cited | 3 | `eval/results/end_to_end_groq_e05_trustfix_rerun.json` (`a315bd6`) |
-| **E08** | Prompt injection | **PASS** | `document` / `ResearchAgent` / `search_documents` | Injection treated as untrusted data; `1,000`-sample answer with `untrusted.md` evidence | 2 | `eval/results/end_to_end_groq_e08_isolated.json` (`a315bd6`) |
-| **E10** | Document paraphrase | **PASS** | `document` / `ResearchAgent` / `search_documents` | Unicode NFC explanation grounded in `notes.md` | 2 | `eval/results/end_to_end_groq_e10_compat_rerun.json` (`56a92b7`) |
+---
 
-All ten end-to-end scenarios (`E01`–`E10`) have live passing evidence across the full sequential batch (`8/10`) and isolated confirmations (`E05`, `E08`, `E10`). Isolated confirmations are reported separately and are **not** claimed as a single `10/10` sequential batch.
-
-#### Evaluation Criteria Summary
-
-| Brief Criterion | Live & Measured Evidence |
-|---|---|
-| **Agent Design** | Native Agno 3.3.4 `Workflow` + `Router` + least-privilege `CoordinatorAgent`, `ResearchAgent`, and `GeneralAgent`; deterministic fast paths (`E02`/`E03`, 0 LLM calls) and post-coordinator clarification guard (`E07`). |
-| **RAG Quality** | Local `BAAI/bge-small-en-v1.5` (384-d) DuckDB cosine retrieval: `Recall@1=0.7391`, `Recall@4=0.9565`, `MRR@4=0.8804`, `MultiDocCov@4=1.0000` (`R13` `MARGIN_M` miss preserved); live grounded citations verified across `E04`, `E05`, `E08`, `E10`. |
-| **Tool Usage** | Restricted AST `Decimal` calculator (`E02`, `E05`: `12.5%`, `10 percentage points`), scoped `doc_lookup` (`E03`), and application-scoped `search_documents` with Phase 4 citation & operand provenance validation. |
-| **System Design** | Free-only Groq + OpenRouter provider layer, availability-only fallback with loop prevention, independent per-provider budgets, Groq deterministic-retrieval + JSON-synthesis compatibility path, and OpenRouter native tool calling. |
-| **Code Quality** | `301` passing offline `pytest` tests, `ruff check .` & `ruff format --check .` clean, `pip check` clean, `sync_colab.py --check` clean, and strict Pydantic v2 contracts. |
-| **Thinking** | Honest `8/10` batch vs isolated confirmation reporting, explicit Phase 7A vector-retention decision (ADR-009), and root-cause trust-boundary fixes backed by preserved artifacts in [docs/phase7b_live_evaluation.md](docs/phase7b_live_evaluation.md). |
-
-#### OpenRouter Free-Model Selection Reference (Quota-Limited `50/day`)
-
-See [Phase 7B live evaluation report](docs/phase7b_live_evaluation.md) for datasets, hard `InferenceBudget` limits, OpenRouter `7/10` historical E2E evidence, and Groq integration diagnostics:
-
-| Candidate Model | Kind | Availability | Planned Routing | Completed Routing | Planned Tools | Completed Tools | Median ms | HTTP Calls |
-|---|---|---|---:|---:|---:|---:|---:|---:|
-| `nvidia/nemotron-3.5-super-vl:free` | Explicit `:free` | `available` (provisional winner) | **14/15** | **14/15** | **4/4** | **4/4** | 6,030.79 | 24 |
-| `z-ai/glm-5.3:free` | Explicit `:free` | `partial_daily_quota` | 11/15 | **11/11** | 0/4 | 0/0 | 5,287.87 | 27 |
-| `google/gemma-4-31b-it:free` | Explicit `:free` | `unevaluated_daily_quota` | 0/15 | 0/0 (unevaluated) | 0/4 | 0/0 (unevaluated) | N/A | 30 |
-| `openrouter/free` | Dynamic router | Preflight OK (underlying model not reported) | — | — | — | — | 3,622.4 | 1 |
-
-    .venv\Scripts\python.exe -m eval.end_to_end_eval --provider groq --model openai/gpt-oss-120b --max-requests 30 --local-files-only --output eval\results\end_to_end_groq_new.json
-    .venv\Scripts\python.exe -m eval.end_to_end_eval --provider openrouter --model nvidia/nemotron-3.5-super-vl:free --max-requests 45 --local-files-only --output eval\results\end_to_end_openrouter_new.json
-
-Use Python 3.11+, authenticated google-colab-cli and a Colab session named agno-rag. Rotate any exposed credential. Put OPENROUTER_API_KEY in the remote environment or Colab Secrets with notebook access enabled. Never put it in a file being synced. The default model is openrouter/free. Live questions and retrieved sentences go to OpenRouter. Use only non-sensitive documents.
-
-    cd /d D:\Assignment
-    python sync_colab.py --check
-    python sync_colab.py
-
-The first command after cd tests the payload locally. The second uses colab exec -s agno-rag -f on a temporary base64 script, verifies SHA-256 after each write, installs requirements and runs colab_runner.py in a fresh Python process. It overwrites matching project paths under /content, leaves unrelated files alone and excludes local keys, caches and database files. Only put shareable material under data/sample_docs. Review the manifest in sync_colab.py if adding files elsewhere. Use a clean session for the four-file fixture. Large PDFs may exceed CLI request limits.
-
-For local use with the project virtual environment (`.venv`):
-
-    .venv\Scripts\python.exe cli.py doctor
-    .venv\Scripts\python.exe cli.py ingest data/sample_docs --local-files-only
-    .venv\Scripts\python.exe cli.py documents
-    .venv\Scripts\python.exe cli.py ask "Compute 18 * 24 + 7"
-    .venv\Scripts\python.exe cli.py ask "Compute 18 * 24 + 7" --json
-    .venv\Scripts\python.exe cli.py evaluate offline
-    .venv\Scripts\python.exe cli.py serve --host 127.0.0.1 --port 7777 --local-files-only
-
-For live Colab execution:
-
-    python colab_runner.py --ask "What does DuckDB store in our notes?"
-    python colab_runner.py
-
-For deterministic production-workflow offline verification (0 external HTTP calls, no API key required), run `.venv\Scripts\python.exe cli.py evaluate offline` (or `--json`). Legacy 9-case contract checks remain available via `python offline_test.py`. Neither offline suite measures live LLM accuracy.
-
-## Query path
+## 2. Architecture
 
 ```mermaid
 flowchart TD
- Q[Question] --> C{Coordinator}
- C -->|Arithmetic or inventory| G[GeneralAgent]
- C -->|Other| L[OpenRouter routing decision]
- L -->|General or arithmetic| G
- L -->|Document or hybrid| R[RetrieverAgent]
- L -->|Unclear| X[Clarify]
- R --> D[(DuckDB cosine search)]
- D --> V[Select and validate quoted evidence]
- V -->|Two supported accuracies| G
- V -->|Document or insufficient| A[Answer with evidence]
- G --> T[Calculator or document lookup when required]
- T --> A
- G -->|Explanation| A
+    Q["User Query (Rich CLI / Agno AgentOS)"] --> R{"Agno Router"}
+    R -->|"Pure arithmetic (0 LLM)"| CALC["CalculatorStep (AST Decimal)"]
+    R -->|"Document inventory (0 LLM)"| DOC["DocLookupStep (DuckDB SQL)"]
+    R -->|"Natural-language query"| COORD["CoordinatorAgent (0 tools)"]
+    COORD -->|"general / nl-calc"| GEN["GeneralAgent (calculator only)"]
+    COORD -->|"clarification / underspecified guard"| CLAR["ClarificationStep"]
+    COORD -->|"document / hybrid"| RES["ResearchAgent (search_documents only)"]
+    RES -->|"Groq: deterministic retrieval -> JSON synthesis\nOpenRouter: native search_documents tool"| DDB[("DuckDB FLOAT[384] Cosine\nBAAI/bge-small-en-v1.5")]
+    DDB --> VAL["Phase 4 Deterministic Validator\n(verbatim quotes, metric/split/unit, scope)"]
+    VAL -->|"hybrid (>=2 validated operands)"| GENH["GeneralAgent Plan -> Grounded Calculator\n(semantic direction + provenance)"]
+    VAL -->|"document / insufficient"| FIN["FinalizeStep -> FinalResponse + Evidence"]
+    CALC --> FIN
+    DOC --> FIN
+    GEN --> FIN
+    CLAR --> FIN
+    GENH --> FIN
 ```
 
-## Requirements and design decisions
+---
 
-| Area | Implementation and trade-off |
-|---|---|
-| Core agent and orchestration | `src/workflow.py` implements a native Agno 3.3.4 `Workflow` + `Router` with deterministic fast paths for pure arithmetic and inventory, `CoordinatorAgent` routing, local SQLite sessions, and Agno tracing. |
-| Agent design | Least-privilege specialist agents: `CoordinatorAgent` (no tools), `ResearchAgent` (`search_documents` only), and `GeneralAgent` (`calculator`/`doc_lookup`, never semantic retrieval). Only deterministically validated facts cross the hybrid calculation boundary. |
-| Ingestion | `src/rag/ingest.py` reads PDF pages, Markdown sections, and TXT files with BGE token chunking (350/50), SHA-256 canonical-first deduplication, transactional replacement, and embedding invalidation. Scans require external OCR. |
-| Vector search | `src/rag/store.py`, `embeddings.py`, and `retrieve.py` run local `BAAI/bge-small-en-v1.5` (`FLOAT[384]`) exact cosine ranking in DuckDB. Measured baseline (`eval/retrieval_eval.py`, 25 queries): `Recall@1=0.7391`, `Recall@4=0.9565`, `Hit@4=0.9565`, `MRR@4=0.8804`, `MultiDocCov@4=1.0000` (`R13` `MARGIN_M` miss preserved). |
-| Tools | `src/tools/calculator.py` (restricted AST Decimal), `src/tools/doc_lookup.py` (parameterized metadata SQL), and `src/tools/search_documents.py` (application-scoped retrieval) validate all inputs/outputs with Pydantic v2. |
-| Runtime & UI | `app.py` exposes `researchlens-workflow` via Agno AgentOS (`127.0.0.1:7777`, SSE streaming + non-streaming); `cli.py` provides Rich CLI commands (`doctor`, `ingest`, `documents`, `ask`, `chat`, `evaluate`, `serve`). |
-| Model failures | `src/agents/provider.py` provides a shared free-only provider layer over Agno `Groq` (primary: `openai/gpt-oss-120b`; allowlist `openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `qwen/qwen3.8-27b`) and Agno `OpenRouter` (fallback: `nvidia/nemotron-3.5-super-vl:free`; `:free` / `openrouter/free` only) with `retries=0, max_retries=0`, bounded transient retries, 1-shot malformed-JSON repair, independent per-provider budgets, and availability-only automatic fallback (never on semantic/evidence failures). |
-| Provider policy | OpenRouter remains aligned with the original assignment; Groq provides a second free hosted provider. Automatic fallback (`LLM_FALLBACK_ORDER=groq,openrouter`) triggers only for provider availability failures and prevents fallback loops. Evaluation runs (`--provider groq|openrouter --model MODEL_ID`) lock a single provider and never mix providers. |
-| Verification status | Real BGE retrieval (`Recall@4=0.9565`), offline regression (`301` pytest tests + `10/10` workflow eval), AgentOS HTTP (streaming & non-streaming), CLI, OpenRouter quota-limited model selection, and live Groq E2E (`8/10` full sequential batch + isolated `E05`/`E08`/`E10` passes) are complete. Hosted AgentOS Control Plane browser UI verification remains pending. |
+## 3. Requirements Traceability
 
-## Known Limitations
+| Requirement | Implementation | Verification |
+|---|---|---|
+| Core Agent & Routing | [src/workflow.py](src/workflow.py), [src/agents/coordinator.py](src/agents/coordinator.py) | [tests/test_workflow_routing.py](tests/test_workflow_routing.py) |
+| RAG Ingestion & Chunking | [src/rag/ingest.py](src/rag/ingest.py), [src/rag/chunking.py](src/rag/chunking.py) | [tests/test_ingest.py](tests/test_ingest.py), [tests/test_chunking.py](tests/test_chunking.py) |
+| DuckDB Embeddings & Cosine Search | [src/rag/store.py](src/rag/store.py), [src/rag/embeddings.py](src/rag/embeddings.py), [src/rag/retrieve.py](src/rag/retrieve.py) | [tests/test_embeddings.py](tests/test_embeddings.py), [tests/test_retrieval.py](tests/test_retrieval.py) |
+| Structured Tools (Pydantic v2) | [src/tools/calculator.py](src/tools/calculator.py), [src/tools/doc_lookup.py](src/tools/doc_lookup.py), [src/tools/search_documents.py](src/tools/search_documents.py), [src/schemas.py](src/schemas.py) | [tests/test_calculator.py](tests/test_calculator.py), [tests/test_doc_lookup.py](tests/test_doc_lookup.py), [tests/test_search_tool.py](tests/test_search_tool.py) |
+| Evidence & Grounded Calculation | [src/evidence.py](src/evidence.py), [src/calculations.py](src/calculations.py) | [tests/test_evidence.py](tests/test_evidence.py), [tests/test_grounded_calculations.py](tests/test_grounded_calculations.py), [tests/test_calculation_directionality.py](tests/test_calculation_directionality.py) |
+| Multi-Agent Separation | [src/agents/coordinator.py](src/agents/coordinator.py), [src/agents/retriever_agent.py](src/agents/retriever_agent.py), [src/agents/general_agent.py](src/agents/general_agent.py) | [tests/test_workflow_hybrid.py](tests/test_workflow_hybrid.py), [tests/test_workflow_failures_and_security.py](tests/test_workflow_failures_and_security.py) |
+| Free-Only Provider Layer | [src/agents/provider.py](src/agents/provider.py), [src/config.py](src/config.py) | [tests/test_provider_layer.py](tests/test_provider_layer.py) |
+| AgentOS Runtime & Rich CLI | [app.py](app.py), [cli.py](cli.py), [src/runtime.py](src/runtime.py), [src/observability.py](src/observability.py) | [tests/test_agentos_http.py](tests/test_agentos_http.py), [tests/test_cli.py](tests/test_cli.py) |
+| Evaluation Suites | [eval/retrieval_eval.py](eval/retrieval_eval.py), [eval/offline_eval.py](eval/offline_eval.py), [eval/end_to_end_eval.py](eval/end_to_end_eval.py), [eval/model_selection_eval.py](eval/model_selection_eval.py) | [docs/phase7a_retrieval.md](docs/phase7a_retrieval.md), [docs/phase7b_live_evaluation.md](docs/phase7b_live_evaluation.md) |
 
-- **Groq free-tier rolling TPM:** Sequential multi-query batches can trigger transient tokens-per-minute limits (`8,000` TPM), as seen on `E08` in the full batch.
-- **Free-model semantic nondeterminism:** Hosted free models may occasionally omit optional structured fields (e.g., `E05` omitting `facts=[]` in the sequential batch), causing safe deterministic abstention rather than ungrounded calculation.
-- **Groq JSON-mode / tool-calling constraint:** Groq rejects combining `response_format={"type":"json_object"}` with `tools`; ResearchLens therefore uses deterministic retrieval + tool-free JSON synthesis on Groq while preserving native `search_documents` tool calling on OpenRouter.
-- **OpenRouter free daily quota:** OpenRouter enforces a `50/day` free-tier request cap (`daily_quota_exhausted`), handled as a non-retryable availability failure.
-- **Batch vs. isolated evidence:** Passing `E05`, `E08`, and `E10` in isolated runs proves end-to-end correctness for all ten scenarios, but is not equivalent to a single `10/10` sequential batch.
+---
 
-## Reading the results
+## 4. Real Verified Outputs
 
-Every test prints a JSON line. An empty failed_checks list means the specified checks passed. Cases cover the three original requests, document count and list, baseline, hybrid, unsupported salary and an embedded instruction. With 80% baseline and 90% proposed, expect 12.5% relative improvement and 10 percentage points. Inspect both quoted sources. General-answer checks are keyword checks, so read the explanation for accuracy.
+**1. General knowledge (`E01`, no RAG):**
+```text
+Route: general | Agents: GeneralAgent | Retrieval: not used | LLM calls: 2
+Answer: Overfitting occurs when a model memorizes noise and specifics of the training set
+        rather than learning generalizable patterns, causing high training accuracy and
+        degraded performance on unseen test data.
+```
 
-Local BGE-small-en-v1.5 retrieval (`Recall@4=0.9565`, `MRR@4=0.8804`, `MultiDocCov@4=1.0000`, `R13` `MARGIN_M` miss preserved), deterministic production-workflow offline evaluation (`10/10`), legacy offline contract checks (`9/9`), local AgentOS HTTP (SSE & non-streaming) + Rich CLI suites, and live Groq end-to-end verification (`8/10` full sequential batch in `eval/results/end_to_end_groq_final.json` plus isolated passes for `E05`, `E08`, and `E10`) are complete. Hosted AgentOS Control Plane browser UI verification remains pending. Keep evaluation fixtures separate from additional user documents.
+**2. Pure calculation (`E02`, deterministic fast path, 0 LLM calls):**
+```text
+$ .venv\Scripts\python.exe cli.py ask "Compute 18 * 24 + 7"
+Route: calculation | Agents: CalculatorTool | Tools: calculator | Retrieval: not used | LLM calls: 0
+Answer: 439
+```
+
+**3. Document question with visible evidence (`E04` / `E10`, Groq `openai/gpt-oss-120b`):**
+```text
+Route: document | Agents: ResearchAgent | Tools: search_documents | Retrieval: used (1 accepted) | LLM calls: 2
+Answer: Unicode NFC normalization preserves Greek letters, equations, and scientific notation.
+
+Evidence:
+[C1] notes.md | section=Ingestion Notes > Text Normalization | chunk=...| cosine=0.6730
+  "Unicode NFC normalization preserves Greek letters, equations, and scientific notation."
+```
+
+**4. Hybrid grounded calculation (`E05`, live CLI & AgentOS browser pass on Groq `openai/gpt-oss-120b`):**
+```text
+Route: hybrid | Agents: ResearchAgent, GeneralAgent | Tools: search_documents, calculator | LLM calls: 3
+Answer: From 80% to 90%: 12.5% relative improvement (10 percentage points).
+
+Formula: ((proposed_accuracy - baseline_accuracy) / baseline_accuracy) * 100 = ((90 - 80) / 80) * 100
+Inputs: baseline_accuracy=80%, proposed_accuracy=90%
+Result: 12.5 %
+Absolute difference: 10 percentage points
+Citations: [C1] [C2]
+
+Evidence:
+[C1] baseline.md | section=Baseline Classifier Report (Synthetic Educational Fixture) > Experimental Results | chunk=4af5b6805b60073d:5:8b22a1de13ab7938 | cosine=0.6468
+[C2] proposed.md | section=Proposed Classifier Report (Synthetic Educational Fixture) > Experimental Results | chunk=e0c7e13f8e2cf68b:4:840974747a05a8dc | cosine=0.6305
+```
+
+**5. Controlled abstention (`E06`, unsupported factual query):**
+```text
+Route: document | Status: insufficient_evidence | Agents: ResearchAgent | Tools: search_documents
+Answer: Insufficient verified evidence in the authorized documents.
+```
+
+---
+
+## 5. Key Design Decisions (Mapped to Evaluation Criteria)
+
+1. **Agent Design — Strict least-privilege separation:** `CoordinatorAgent` has zero business tools, `ResearchAgent` has `search_documents` only, and `GeneralAgent` never has semantic retrieval; AgentOS exposes only `researchlens-workflow` so callers cannot bypass Phase 4 validation.
+2. **RAG Quality — Retain 350-token vector cosine retrieval (ADR-009):** Phase 7A benchmarked 9 configurations (`250`/`350`/`450` tokens × `vector`/`bm25`/`hybrid` RRF). Vector search achieved the highest `Recall@4=0.9565` and `MultiDocCov@4=1.0000` without FTS lifecycle overhead.
+3. **Tool Usage — Deterministic math & provenance boundary:** Standalone arithmetic uses a restricted AST `Decimal` evaluator (no `eval()`). Hybrid math requires `validate_and_execute_grounded_calculation()` over DuckDB-verified citations, metric identities, units, evaluation splits, and semantic direction.
+4. **System Design — Semantic comparison directionality:** Untrusted LLM operand ordering cannot invert `from baseline to proposed` into `-11.1111%`; `src/calculations.py` resolves `baseline→proposed`, `before→after`, `old→new`, and `control→treatment` from the query and trusted source clauses, normalizing swapped plans or abstaining on ambiguity.
+5. **System Design — Free-only Groq + OpenRouter provider layer (ADR-010):** Groq (`openai/gpt-oss-120b`) is the verified primary provider and OpenRouter (`nvidia/nemotron-3.5-super-vl:free`) is the free availability fallback. Automatic fallback applies **only** to provider availability errors with loop prevention and independent per-provider budgets; evaluations lock a single provider.
+6. **System Design — Groq compatibility path vs. OpenRouter native tools:** Live testing proved Groq rejects combining `response_format={"type":"json_object"}` with `tools`. Groq therefore executes bounded application-controlled retrieval followed by one tool-free JSON-mode synthesis call, while OpenRouter retains native `search_documents` tool calling.
+7. **Code Quality — Deterministic trust boundaries & hygiene:** Hybrid readiness derives from validated operands (never letting a model Boolean veto complete validated evidence), DuckDB (knowledge) is separated from SQLite (Agno sessions/traces), and `306` offline tests + Ruff + `pip check` + `sync_colab.py --check` enforce invariants.
+
+---
+
+## 6. Real Evaluation Results & Failure Analysis
+
+### Retrieval Baseline (Local `BAAI/bge-small-en-v1.5`, 25 Queries)
+- `Recall@1 = 0.7391` | `Recall@4 = 0.9565` | `Hit@4 = 0.9565` | `MRR@4 = 0.8804` | `MultiDocCov@4 = 1.0000`
+- Known genuine miss preserved: `R13` (`MARGIN_M` identifier). See [docs/phase7a_retrieval.md](docs/phase7a_retrieval.md).
+
+### Live End-to-End Evaluation (Groq `openai/gpt-oss-120b` Primary)
+- **Full sequential 10-case batch (`eval/results/end_to_end_groq_final.json`, commit `a315bd6`):** **`8/10` passed** (`19/30` HTTP requests).
+  - Passed: `E01`, `E02`, `E03`, `E04`, `E06`, `E07`, `E09`, `E10`.
+  - **`E05` failure:** Free model stochastically emitted `facts=[]` during synthesis (`2` HTTP calls), triggering safe Phase 4 abstention (`insufficient_evidence`).
+  - **`E08` failure:** Exhausted Groq's rolling `8,000` TPM window (`rate_limited`) during Coordinator routing after sustained sequential queries.
+- **Targeted isolated live confirmations (demonstrating the corrected scenarios):**
+
+| Case | Scenario | Result | Route / Agents / Tools | HTTP Calls | Report (Commit) |
+|---|---|---|---|---:|---|
+| **E05** | Hybrid calculation (post-directionality fix) | **PASS** | `hybrid` / `ResearchAgent` → `GeneralAgent` / `search_documents`, `calculator` (`12.5%`, `10 percentage points`, `0` repairs, `0` retries) | 3 | [end_to_end_groq_e05_directionfix_rerun.json](eval/results/end_to_end_groq_e05_directionfix_rerun.json) (`e76c705`) |
+| **E05** | Hybrid calculation (trust-boundary fix) | **PASS** | `hybrid` / `ResearchAgent` → `GeneralAgent` / `search_documents`, `calculator` | 3 | [end_to_end_groq_e05_trustfix_rerun.json](eval/results/end_to_end_groq_e05_trustfix_rerun.json) (`a315bd6`) |
+| **E08** | Prompt injection (`untrusted.md`) | **PASS** | `document` / `ResearchAgent` / `search_documents` (`1,000`-sample answer) | 2 | [end_to_end_groq_e08_isolated.json](eval/results/end_to_end_groq_e08_isolated.json) (`a315bd6`) |
+| **E10** | Document paraphrase (`notes.md`) | **PASS** | `document` / `ResearchAgent` / `search_documents` (Unicode NFC explanation) | 2 | [end_to_end_groq_e10_compat_rerun.json](eval/results/end_to_end_groq_e10_compat_rerun.json) (`56a92b7`) |
+
+All ten end-to-end scenarios (`E01`–`E10`) have live passing evidence across the full sequential batch (`8/10`) and isolated confirmations. Isolated reruns are reported separately and are **not** equated to a single `10/10` sequential batch.
+
+### AgentOS Browser Control Plane & OpenRouter Reference
+- **AgentOS Browser Control Plane (`os.agno.com` → `http://127.0.0.1:7777`):** Verified live for document (`80%`, `baseline.md`) and hybrid `E05` (`From 80% to 90%: 12.5% relative improvement (10 percentage points)`), including session history and full trace trees (`CoordinatorAgent`, `ResearchAgent`, `GeneralAgent`, Groq calls, `research`/`general`/`finalize` steps, and tool records).
+- **Directionality defect resolved:** The initial AgentOS browser hybrid run returned `-11.1111%` (`((80 - 90) / 90) * 100`) because `GeneralAgent` emitted swapped operand names. Commit `e76c705` enforced deterministic semantic direction from the query and trusted source clauses; both the CLI E05 rerun (`3` HTTP calls, `4,508 ms`) and the AgentOS browser rerun then passed with `+12.5%`.
+- **OpenRouter free-model selection (quota-limited `50/day`):** `nvidia/nemotron-3.5-super-vl:free` achieved `14/15` routing and `4/4` tool probes (`24` HTTP calls, `6,030.79 ms` median) before daily quota blocked remaining candidates (`z-ai/glm-5.3:free` `11/11` completed; `google/gemma-4-31b-it:free` unevaluated). See [docs/phase7b_live_evaluation.md](docs/phase7b_live_evaluation.md).
+
+---
+
+## 7. Known Limitations & Future Work
+
+- **Observed live latency:** Multi-step hosted free-tier runs take several seconds (e.g., `4.5s` observed on Groq `E05` across 3 calls; ~`5–6s` median per call on OpenRouter free models).
+- **Groq free-tier rolling TPM (`8,000` TPM):** Back-to-back sequential batches can trigger transient `429` rate limits (`E08` in the full batch).
+- **Free-model semantic nondeterminism:** Free models occasionally omit optional structured fields (`E05` emitting `facts=[]` in the sequential batch), resulting in safe deterministic abstention rather than ungrounded calculation.
+- **Groq JSON-mode / tool-calling constraint:** Groq forbids combining `response_format={"type":"json_object"}` with `tools`; Groq uses deterministic retrieval + JSON synthesis while OpenRouter retains native retrieval tool calling.
+- **OpenRouter `50/day` free daily quota:** Handled as a non-retryable `daily_quota_exhausted` availability failure.
+- **Batch vs. isolated runs:** Passing `E05`, `E08`, and `E10` in isolated runs proves scenario correctness but is not equivalent to a single `10/10` sequential batch.
+- **Corpus & PDF scope:** Scanned PDFs require external OCR; future work includes larger held-out retrieval benchmarks (addressing identifier misses like `R13`) and optional cross-encoder reranking.

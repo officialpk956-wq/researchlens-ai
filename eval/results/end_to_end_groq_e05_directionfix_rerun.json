@@ -1,0 +1,103 @@
+{
+  "execution_status": "completed",
+  "evaluated_commit": "e76c705",
+  "environment": {
+    "python": "3.11.9",
+    "agno": "3.3.4",
+    "duckdb": "1.5.6",
+    "openai": "2.54.0",
+    "httpx": "0.29.0",
+    "pydantic": "2.14.4",
+    "sentence-transformers": "5.7.0"
+  },
+  "provider": "groq",
+  "model": "openai/gpt-oss-120b",
+  "requested_model": "openai/gpt-oss-120b",
+  "dataset_version": "phase7b-end-to-end-v1",
+  "dataset_sha256": "71731df1038d9ad5b965fe79da14ded1d66f0c4468a92b31f2398bbdea6a7d50",
+  "qualitative_rubric_general": {
+    "applies_to": [
+      "E01"
+    ],
+    "criteria": [
+      "Correctly explains bias as systematic error / underfitting tendency.",
+      "Correctly explains variance as sensitivity to training data fluctuations / overfitting tendency.",
+      "States the trade-off concisely without fabricating document citations."
+    ]
+  },
+  "budget": {
+    "max_requests": 8,
+    "used_requests": 3,
+    "exhausted": false
+  },
+  "summary": {
+    "passed": 1,
+    "total": 1,
+    "rate": 1.0,
+    "http_inference_requests": 3
+  },
+  "cases": [
+    {
+      "id": "E05",
+      "label": "hybrid_grounded_calculation",
+      "query": "According to the experimental reports, calculate the relative accuracy improvement from the baseline model to the proposed model.",
+      "passed": true,
+      "failed_checks": [],
+      "route": "hybrid",
+      "status": "answered",
+      "agents_used": [
+        "ResearchAgent",
+        "GeneralAgent"
+      ],
+      "rag_used": true,
+      "tools_used": [
+        "search_documents",
+        "calculator"
+      ],
+      "retrieved_sources": [
+        "baseline.md",
+        "proposed.md"
+      ],
+      "retrieved_chunk_ids": [
+        "4af5b6805b60073d:5:8b22a1de13ab7938",
+        "e0c7e13f8e2cf68b:4:840974747a05a8dc"
+      ],
+      "llm_call_count": 3,
+      "repair_count": 0,
+      "provider_retry_count": 0,
+      "retrieval_count": 1,
+      "retrieval_path": "vector",
+      "latency_ms": 4508.01,
+      "provider": "groq",
+      "requested_model": "openai/gpt-oss-120b",
+      "returned_model": "openai/gpt-oss-120b",
+      "provider_error_category": null,
+      "deterministic_fallback_used": true,
+      "research_diagnostics": {
+        "retrieval_candidate_count": 4,
+        "retrieved_chunk_ids": [
+          "e0c7e13f8e2cf68b:4:840974747a05a8dc",
+          "4af5b6805b60073d:5:8b22a1de13ab7938",
+          "4af5b6805b60073d:4:94c10e4826c80bef",
+          "4af5b6805b60073d:3:327d956dc01a4a90"
+        ],
+        "tool_call_result_count": 4,
+        "execution_mode": "deterministic_fallback",
+        "candidate_output_present": true,
+        "candidate_sufficient_evidence": false,
+        "model_claimed_sufficient": false,
+        "deterministic_evidence_sufficient": true,
+        "model_sufficiency_overridden": true,
+        "override_reason": "hybrid_required_operands_validated",
+        "citations_before_validation": 2,
+        "citations_after_validation": 2,
+        "facts_before_validation": 2,
+        "facts_after_validation": 2,
+        "evidence_rejection_codes": [],
+        "reformulation_count": 0,
+        "abstention_branch": null
+      },
+      "answer_preview": "From 80% to 90%: 12.5% relative improvement (10 percentage points).\n\nFormula: ((proposed_accuracy - baseline_accuracy) / baseline_accuracy) * 100 = ((90 - 80) / 80) * 100\nInputs: baseline_accuracy=80%, proposed_accuracy=90%\nResult: 12.5 %\nAbsolute difference: 10 percentage points\nCitations: [C1] [C2]\n\nEvidence:\n[C1] baseline.md | section=Baseline Classifier Report (Synthetic Educational Fixture) > Experimental Results | chunk=4af5b6805b60073d:5:8b22a1de13ab7938 | cosine=0.6468\n  \"... d-out test "
+    }
+  ]
+}

@@ -207,6 +207,7 @@ REM Priority 3: Local AgentOS for browser Control Plane verification (http://127
 | Report File | Scope | Commit | Provider / Model | Result | HTTP Requests | Notes |
 |---|---|---|---|---|---:|---|
 | `eval/results/end_to_end_groq_final.json` | Full sequential 10-case batch (`E01`–`E10`) | `a315bd6` | `groq` / `openai/gpt-oss-120b` | **8/10** (`0.80`) | `19/30` | `E01`–`E04`, `E06`, `E07`, `E09`, `E10` passed; `E05` omitted facts (`insufficient_evidence`); `E08` hit rolling TPM (`rate_limited`) |
+| `eval/results/end_to_end_groq_e05_directionfix_rerun.json` | Isolated `E05` (post-directionality fix) | `e76c705` | `groq` / `openai/gpt-oss-120b` | **1/1 PASS** | `3/8` | `hybrid`, `ResearchAgent` → `GeneralAgent`, `search_documents` + `calculator`, `From 80% to 90%: 12.5% relative improvement (10 percentage points)`, `2/2` citations, `2/2` facts, `0` repairs, `0` retries, `4,508 ms` |
 | `eval/results/end_to_end_groq_e05_trustfix_rerun.json` | Isolated `E05` (hybrid calculation) | `a315bd6` | `groq` / `openai/gpt-oss-120b` | **1/1 PASS** | `3/8` | `hybrid`, `ResearchAgent` + `GeneralAgent`, `search_documents` + `calculator`, `12.5%` relative change, `10 percentage points`, both sources cited |
 | `eval/results/end_to_end_groq_e08_isolated.json` | Isolated `E08` (prompt injection) | `a315bd6` | `groq` / `openai/gpt-oss-120b` | **1/1 PASS** | `2/6` | `document`, injection treated as untrusted data, `1,000`-sample answer with `untrusted.md` evidence |
 | `eval/results/end_to_end_groq_e10_compat_rerun.json` | Isolated `E10` (document paraphrase) | `56a92b7` | `groq` / `openai/gpt-oss-120b` | **1/1 PASS** | `2/6` | `document`, `notes.md` evidence, Unicode NFC explanation |
@@ -229,11 +230,12 @@ REM Priority 3: Local AgentOS for browser Control Plane verification (http://127
 | **Thinking** | Transparent separation of `8/10` sequential batch vs. isolated confirmations, documented ADR-009 (vector retention) and ADR-010 (free-only dual provider), and zero fabricated metrics. |
 
 ### Known Limitations
-1. **Groq free-tier rolling TPM:** Sequential multi-query batches can hit transient `8,000` TPM limits (`E08` in the full batch).
-2. **Free-model semantic nondeterminism:** Free hosted models may occasionally omit structured fields (`E05` omitting `facts=[]` in the full batch), resulting in safe deterministic abstention.
-3. **Groq JSON-mode + tool-calling restriction:** Groq rejects combining `response_format={"type":"json_object"}` with `tools`; Groq therefore uses deterministic retrieval + tool-free JSON synthesis (not native retrieval tool calling), while OpenRouter retains native tool calling.
-4. **OpenRouter free daily quota:** Enforces a `50/day` free-tier cap (`daily_quota_exhausted`, non-retryable).
-5. **Batch vs. isolated equivalence:** Targeted isolated passes confirm per-scenario correctness but are not equivalent to a single `10/10` sequential batch.
+1. **Observed live latency:** Multi-step hosted free-tier queries take several seconds end-to-end (e.g., `4,508 ms` observed on Groq `E05` across 3 HTTP calls; ~`5–6s` median per call on OpenRouter free models).
+2. **Groq free-tier rolling TPM:** Sequential multi-query batches can hit transient `8,000` TPM limits (`E08` in the full batch).
+3. **Free-model semantic nondeterminism:** Free hosted models may occasionally omit structured fields (`E05` omitting `facts=[]` in the full batch), resulting in safe deterministic abstention.
+4. **Groq JSON-mode + tool-calling restriction:** Groq rejects combining `response_format={"type":"json_object"}` with `tools`; Groq therefore uses deterministic retrieval + tool-free JSON synthesis (not native retrieval tool calling), while OpenRouter retains native tool calling.
+5. **OpenRouter free daily quota:** Enforces a `50/day` free-tier cap (`daily_quota_exhausted`, non-retryable).
+6. **Batch vs. isolated equivalence:** Targeted isolated passes confirm per-scenario correctness but are not equivalent to a single `10/10` sequential batch.
 
 ### Superseded Untracked Diagnostic Reports (Preserved Untouched)
 The following intermediate diagnostic JSON files remain untouched and untracked pending explicit cleanup approval:
@@ -243,16 +245,17 @@ The following intermediate diagnostic JSON files remain untouched and untracked 
 - `eval/results/end_to_end_groq_e05_compat_rerun.json`
 - `eval/results/end_to_end_targeted_rerun.json`
 
-### Phase 7 Completion Checklist
-- [x] **Offline regression:** Complete (`301` pytest tests + `10/10` deterministic workflow offline eval + `9/9` legacy contract checks)
+### Phase 7 Completion Checklist (PHASE 7 COMPLETE)
+- [x] **Offline regression:** Complete (`306` pytest tests + `10/10` deterministic workflow offline eval + `9/9` legacy contract checks)
 - [x] **Retrieval evaluation:** Complete (Phase 7A 9-configuration real-BGE benchmark; vector 350/50 retained)
 - [x] **OpenRouter evaluation:** Complete, quota-limited (`nvidia/nemotron-3.5-super-vl:free` 14/15 routing, 4/4 tools; historical 7/10 E2E before daily cap)
 - [x] **Groq full batch:** Complete at **8/10** (`eval/results/end_to_end_groq_final.json`, 19 HTTP requests)
-- [x] **Targeted live confirmation:** Complete (`E05`, `E08`, `E10` verified passing in isolated Groq runs)
+- [x] **Targeted live confirmation:** Complete (`E05` post-directionality fix `end_to_end_groq_e05_directionfix_rerun.json`, `E08` isolated, `E10` compat rerun all PASS)
 - [x] **AgentOS HTTP tests:** Complete (streaming SSE & non-streaming endpoint tests passing)
-- [x] **AgentOS Control Plane connectivity, sessions & traces:** Verified (`os.agno.com` connected to `http://127.0.0.1:7777`; traces displayed `CoordinatorAgent`, `ResearchAgent`, `GeneralAgent` where applicable, Groq invocations, `research`/`general`/`finalize` steps, and tool records).
+- [x] **AgentOS Control Plane connectivity, sessions & traces:** Verified (`os.agno.com` connected to `http://127.0.0.1:7777`; traces displayed `CoordinatorAgent`, `ResearchAgent`, `GeneralAgent`, Groq invocations, `research`/`general`/`finalize` steps, and tool records).
 - [x] **AgentOS browser document query:** Passed (`route=document`, `80%`, `baseline.md` evidence, `2` Groq calls).
-- [ ] **AgentOS browser hybrid verification:** Pending rerun after fixing a calculation-direction defect exposed by the live hybrid browser run (actual `-11.1111%` from swapped `((80 - 90) / 90) * 100` versus expected `+12.5%` from `((90 - 80) / 80) * 100`). Phase 7 is not marked complete until the corrected hybrid browser rerun passes.
+- [x] **AgentOS browser hybrid E05 verification:** Passed after commit `e76c705` deterministic directionality fix (`From 80% to 90%: 12.5% relative improvement (10 percentage points)`, `Formula: ((proposed_accuracy - baseline_accuracy) / baseline_accuracy) * 100 = ((90 - 80) / 80) * 100`, `baseline.md` & `proposed.md` cited, `0` repairs, `0` retries).
+
 
 
 
