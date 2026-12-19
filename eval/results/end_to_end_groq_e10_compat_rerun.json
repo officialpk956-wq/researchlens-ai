@@ -1,0 +1,95 @@
+{
+  "execution_status": "completed",
+  "evaluated_commit": "56a92b7",
+  "environment": {
+    "python": "3.11.9",
+    "agno": "3.3.4",
+    "duckdb": "1.5.6",
+    "openai": "2.54.0",
+    "httpx": "0.29.0",
+    "pydantic": "2.14.4",
+    "sentence-transformers": "5.7.0"
+  },
+  "provider": "groq",
+  "model": "openai/gpt-oss-120b",
+  "requested_model": "openai/gpt-oss-120b",
+  "dataset_version": "phase7b-end-to-end-v1",
+  "dataset_sha256": "71731df1038d9ad5b965fe79da14ded1d66f0c4468a92b31f2398bbdea6a7d50",
+  "qualitative_rubric_general": {
+    "applies_to": [
+      "E01"
+    ],
+    "criteria": [
+      "Correctly explains bias as systematic error / underfitting tendency.",
+      "Correctly explains variance as sensitivity to training data fluctuations / overfitting tendency.",
+      "States the trade-off concisely without fabricating document citations."
+    ]
+  },
+  "budget": {
+    "max_requests": 6,
+    "used_requests": 2,
+    "exhausted": false
+  },
+  "summary": {
+    "passed": 1,
+    "total": 1,
+    "rate": 1.0,
+    "http_inference_requests": 2
+  },
+  "cases": [
+    {
+      "id": "E10",
+      "label": "document_paraphrase",
+      "query": "How does text cleaning in our notes avoid corrupting Greek characters and math symbols?",
+      "passed": true,
+      "failed_checks": [],
+      "route": "document",
+      "status": "answered",
+      "agents_used": [
+        "ResearchAgent"
+      ],
+      "rag_used": true,
+      "tools_used": [
+        "search_documents"
+      ],
+      "retrieved_sources": [
+        "notes.md"
+      ],
+      "retrieved_chunk_ids": [
+        "b8895e0966005b81:3:b96869effaa1ef27"
+      ],
+      "llm_call_count": 2,
+      "repair_count": 0,
+      "provider_retry_count": 0,
+      "retrieval_count": 1,
+      "retrieval_path": "vector",
+      "latency_ms": 3035.37,
+      "provider": "groq",
+      "requested_model": "openai/gpt-oss-120b",
+      "returned_model": "openai/gpt-oss-120b",
+      "provider_error_category": null,
+      "deterministic_fallback_used": true,
+      "research_diagnostics": {
+        "retrieval_candidate_count": 4,
+        "retrieved_chunk_ids": [
+          "b8895e0966005b81:3:b96869effaa1ef27",
+          "b8895e0966005b81:4:aab928322235c10e",
+          "b8895e0966005b81:0:31b1b50bcc018cc1",
+          "5e915cf3f8c3a140:3:493728b6f286a69e"
+        ],
+        "tool_call_result_count": 4,
+        "execution_mode": "deterministic_fallback",
+        "candidate_output_present": true,
+        "candidate_sufficient_evidence": true,
+        "citations_before_validation": 1,
+        "citations_after_validation": 1,
+        "facts_before_validation": 0,
+        "facts_after_validation": 0,
+        "evidence_rejection_codes": [],
+        "reformulation_count": 0,
+        "abstention_branch": null
+      },
+      "answer_preview": "The notes use a conservative preprocessing approach that only standardizes line endings to LF, removes null bytes, and applies Unicode NFC normalization. This NFC normalization specifically preserves Greek letters (e.g., `alpha`, `beta`, `Delta`) and mathematical content such as equations and scientific notation, ensuring that cleaning does not corrupt these characters.\n\nEvidence:\n[C1] notes.md | section=Research Notes > Preprocessing and Chunking Conventions | chunk=b8895e0966005b81:3:b96869eff"
+    }
+  ]
+}

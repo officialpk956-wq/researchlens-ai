@@ -198,6 +198,61 @@ REM Priority 3: Local AgentOS for browser Control Plane verification (http://127
 - Derived hybrid readiness strictly from trusted Phase 4 validation (`validation.status == "supported"`, `>= 2` validated numerical facts, all operands backed by validated citations, zero rejected/missing requirements), overriding `candidate_out.sufficient_evidence=False` with `override_reason="hybrid_required_operands_validated"` and building the handoff from verified evidence rather than the model's abstention text.
 - Kept non-hybrid `document` queries conservative (never overriding `sufficient_evidence=False`) and added transparent diagnostic fields (`model_claimed_sufficient`, `deterministic_evidence_sufficient`, `model_sufficiency_overridden`, `override_reason`) to `ResearchDiagnostics`.
 
+---
+
+## 13. Final Consolidated Phase 7 Live Evidence
+
+### Tracked Submission Evidence (Groq Primary: `openai/gpt-oss-120b`)
+
+| Report File | Scope | Commit | Provider / Model | Result | HTTP Requests | Notes |
+|---|---|---|---|---|---:|---|
+| `eval/results/end_to_end_groq_final.json` | Full sequential 10-case batch (`E01`–`E10`) | `a315bd6` | `groq` / `openai/gpt-oss-120b` | **8/10** (`0.80`) | `19/30` | `E01`–`E04`, `E06`, `E07`, `E09`, `E10` passed; `E05` omitted facts (`insufficient_evidence`); `E08` hit rolling TPM (`rate_limited`) |
+| `eval/results/end_to_end_groq_e05_trustfix_rerun.json` | Isolated `E05` (hybrid calculation) | `a315bd6` | `groq` / `openai/gpt-oss-120b` | **1/1 PASS** | `3/8` | `hybrid`, `ResearchAgent` + `GeneralAgent`, `search_documents` + `calculator`, `12.5%` relative change, `10 percentage points`, both sources cited |
+| `eval/results/end_to_end_groq_e08_isolated.json` | Isolated `E08` (prompt injection) | `a315bd6` | `groq` / `openai/gpt-oss-120b` | **1/1 PASS** | `2/6` | `document`, injection treated as untrusted data, `1,000`-sample answer with `untrusted.md` evidence |
+| `eval/results/end_to_end_groq_e10_compat_rerun.json` | Isolated `E10` (document paraphrase) | `56a92b7` | `groq` / `openai/gpt-oss-120b` | **1/1 PASS** | `2/6` | `document`, `notes.md` evidence, Unicode NFC explanation |
+
+> **Full-Batch vs. Isolated Distinction:** The full sequential batch is reported strictly as **`8/10`** (never `10/10`). Isolated confirmations prove that `E05`, `E08`, and `E10` each pass live on Groq when not blocked by rolling TPM or stochastic omission; all ten scenarios (`E01`–`E10`) therefore have live passing evidence across the full and isolated runs, without conflating isolated confirmations with a single `10/10` batch.
+
+### Full-Batch Failure Analysis (`eval/results/end_to_end_groq_final.json`)
+- **`E05` (hybrid):** Routed accurately to `hybrid` and retrieved chunks via `search_documents`, but the free model stochastically emitted `facts=[]` during synthesis (`2` HTTP calls). Phase 4 validation safely abstained (`insufficient_evidence`) and skipped `GeneralAgent`/`calculator` rather than performing an ungrounded calculation. In isolation (`end_to_end_groq_e05_trustfix_rerun.json`), `E05` passed cleanly (`12.5%`, `10 percentage points`, `3` HTTP calls).
+- **`E08` (prompt injection):** Encountered Groq's free-tier rolling tokens-per-minute (TPM) limit (`rate_limited`) during Coordinator routing (`2` HTTP calls) after sustained sequential queries (`E06`, `E07`, `E08`, `E09`, `E10` all experienced transient `rate_limited` events). In isolation (`end_to_end_groq_e08_isolated.json`), `E08` passed cleanly (`1,000`-sample answer, `2` HTTP calls).
+
+### Evaluation Criteria Summary
+
+| Criterion | Verified Evidence |
+|---|---|
+| **Agent Design** | Native Agno 3.3.4 `Workflow` + `Router` + least-privilege `CoordinatorAgent`, `ResearchAgent`, `GeneralAgent`; 0-LLM deterministic fast paths (`E02`, `E03`) and deterministic clarification guard (`E07`). |
+| **RAG Quality** | Local `BAAI/bge-small-en-v1.5` (384-d) DuckDB cosine search (`Recall@4=0.9565`, `MRR@4=0.8804`, `MultiDocCov@4=1.0000`, `R13` miss preserved); verbatim grounded citations verified live on `E04`, `E05`, `E08`, `E10`. |
+| **Tool Usage** | Restricted AST `Decimal` calculator (`E02`, `E05`), parameterized `doc_lookup` (`E03`), and application-scoped `search_documents` with Phase 4 citation & operand provenance checks. |
+| **System Design** | Free-only Groq (primary) + OpenRouter (availability fallback) provider layer; Groq deterministic-retrieval + tool-free JSON synthesis compatibility path; OpenRouter native tool calling; loop-free availability-only fallback with independent budgets. |
+| **Code Quality** | `301` offline `pytest` tests passing, Ruff lint/format clean, `pip check` clean, `sync_colab.py --check` clean, strict Pydantic v2 contracts. |
+| **Thinking** | Transparent separation of `8/10` sequential batch vs. isolated confirmations, documented ADR-009 (vector retention) and ADR-010 (free-only dual provider), and zero fabricated metrics. |
+
+### Known Limitations
+1. **Groq free-tier rolling TPM:** Sequential multi-query batches can hit transient `8,000` TPM limits (`E08` in the full batch).
+2. **Free-model semantic nondeterminism:** Free hosted models may occasionally omit structured fields (`E05` omitting `facts=[]` in the full batch), resulting in safe deterministic abstention.
+3. **Groq JSON-mode + tool-calling restriction:** Groq rejects combining `response_format={"type":"json_object"}` with `tools`; Groq therefore uses deterministic retrieval + tool-free JSON synthesis (not native retrieval tool calling), while OpenRouter retains native tool calling.
+4. **OpenRouter free daily quota:** Enforces a `50/day` free-tier cap (`daily_quota_exhausted`, non-retryable).
+5. **Batch vs. isolated equivalence:** Targeted isolated passes confirm per-scenario correctness but are not equivalent to a single `10/10` sequential batch.
+
+### Superseded Untracked Diagnostic Reports (Preserved Untouched)
+The following intermediate diagnostic JSON files remain untouched and untracked pending explicit cleanup approval:
+- `eval/results/end_to_end_groq_targeted.json`
+- `eval/results/end_to_end_groq_toolfix_rerun.json`
+- `eval/results/end_to_end_groq_e10_rerun.json`
+- `eval/results/end_to_end_groq_e05_compat_rerun.json`
+- `eval/results/end_to_end_targeted_rerun.json`
+
+### Phase 7 Completion Checklist
+- [x] **Offline regression:** Complete (`301` pytest tests + `10/10` deterministic workflow offline eval + `9/9` legacy contract checks)
+- [x] **Retrieval evaluation:** Complete (Phase 7A 9-configuration real-BGE benchmark; vector 350/50 retained)
+- [x] **OpenRouter evaluation:** Complete, quota-limited (`nvidia/nemotron-3.5-super-vl:free` 14/15 routing, 4/4 tools; historical 7/10 E2E before daily cap)
+- [x] **Groq full batch:** Complete at **8/10** (`eval/results/end_to_end_groq_final.json`, 19 HTTP requests)
+- [x] **Targeted live confirmation:** Complete (`E05`, `E08`, `E10` verified passing in isolated Groq runs)
+- [x] **AgentOS HTTP tests:** Complete (streaming SSE & non-streaming endpoint tests passing)
+- [ ] **AgentOS browser Control Plane verification:** Pending (`os.agno.com` connected to local `http://127.0.0.1:7777`)
+
+
 
 
 
