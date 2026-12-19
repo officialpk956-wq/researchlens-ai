@@ -273,11 +273,36 @@ def classify_provider_exception(
             status_code=int(status_code),
         )
     if "tool" in low and (
-        "unsupported" in low or "not supported" in low or "does not support" in low
+        "unsupported" in low
+        or "not supported" in low
+        or "does not support" in low
+        or (
+            "tool_use_failed" in low
+            and any(
+                marker in low
+                for marker in (
+                    "tool choice is none",
+                    "failed to call a function",
+                    "tool calling is unavailable",
+                    "does not support tool",
+                )
+            )
+            and not any(
+                defect in low
+                for defect in (
+                    "not in request.tools",
+                    "invalid argument",
+                    "missing required",
+                    "validation error",
+                    "unauthorized",
+                )
+            )
+        )
     ):
         return ProviderExecutionError(
             "unsupported_tool_calling",
             f"Selected free model does not support native tool calling: {msg}",
+            status_code=400 if status_code == 400 else None,
         )
     if status_code == 404 or (
         "model" in low

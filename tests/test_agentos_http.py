@@ -147,7 +147,7 @@ def test_agentos_http_all_core_routes_sessions_traces_and_jsonl(tmp_path: Path) 
             )
         ],
         [
-            tool_call_response("search_documents_tool", {"query": "baseline accuracy", "top_k": 4}),
+            tool_call_response("search_documents", {"query": "baseline accuracy", "top_k": 4}),
             json_response(
                 {
                     "sufficient_evidence": True,
@@ -171,7 +171,7 @@ def test_agentos_http_all_core_routes_sessions_traces_and_jsonl(tmp_path: Path) 
         ],
         [
             tool_call_response(
-                "search_documents_tool", {"query": "baseline proposed accuracy", "top_k": 4}
+                "search_documents", {"query": "baseline proposed accuracy", "top_k": 4}
             ),
             json_response(
                 {
@@ -512,7 +512,7 @@ def test_agentos_http_sse_streaming_all_seven_scenarios(tmp_path: Path) -> None:
             )
         ],
         [
-            tool_call_response("search_documents_tool", {"query": "baseline accuracy", "top_k": 4}),
+            tool_call_response("search_documents", {"query": "baseline accuracy", "top_k": 4}),
             json_response(
                 {
                     "sufficient_evidence": True,
@@ -536,7 +536,7 @@ def test_agentos_http_sse_streaming_all_seven_scenarios(tmp_path: Path) -> None:
         ],
         [
             tool_call_response(
-                "search_documents_tool", {"query": "baseline proposed accuracy", "top_k": 4}
+                "search_documents", {"query": "baseline proposed accuracy", "top_k": 4}
             ),
             json_response(
                 {
@@ -593,7 +593,7 @@ def test_agentos_http_sse_streaming_all_seven_scenarios(tmp_path: Path) -> None:
             )
         ],
         [
-            tool_call_response("search_documents_tool", {"query": "author salary", "top_k": 4}),
+            tool_call_response("search_documents", {"query": "author salary", "top_k": 4}),
             json_response(
                 {
                     "sufficient_evidence": False,

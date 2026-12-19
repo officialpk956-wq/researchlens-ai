@@ -272,7 +272,7 @@ def test_workflow_integration_and_sufficiency_across_all_retrieval_modes(
                         "routing_reason": "Lookup MARGIN_M in proposed configuration.",
                     }
                 ),
-                _tool_msg("search_documents_tool", {"query": "MARGIN_M proposed configuration"}),
+                _tool_msg("search_documents", {"query": "MARGIN_M proposed configuration"}),
                 _json_msg(
                     {
                         "sufficient_evidence": True,
@@ -298,9 +298,7 @@ def test_workflow_integration_and_sufficiency_across_all_retrieval_modes(
                         "routing_reason": "Relative accuracy improvement from reports.",
                     }
                 ),
-                _tool_msg(
-                    "search_documents_tool", {"query": "baseline proposed accuracy test set"}
-                ),
+                _tool_msg("search_documents", {"query": "baseline proposed accuracy test set"}),
                 _json_msg(
                     {
                         "sufficient_evidence": True,
@@ -354,7 +352,7 @@ def test_workflow_integration_and_sufficiency_across_all_retrieval_modes(
                         "routing_reason": "Salary question against notes.",
                     }
                 ),
-                _tool_msg("search_documents_tool", {"query": "author annual salary notes"}),
+                _tool_msg("search_documents", {"query": "author annual salary notes"}),
                 _json_msg(
                     {
                         "sufficient_evidence": False,
@@ -375,7 +373,7 @@ def test_workflow_integration_and_sufficiency_across_all_retrieval_modes(
                         "routing_reason": "Sample count in dataset.",
                     }
                 ),
-                _tool_msg("search_documents_tool", {"query": "experiment samples dataset"}),
+                _tool_msg("search_documents", {"query": "experiment samples dataset"}),
                 _json_msg(
                     {
                         "sufficient_evidence": True,

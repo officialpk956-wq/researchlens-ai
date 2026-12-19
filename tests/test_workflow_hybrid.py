@@ -84,7 +84,7 @@ def test_hybrid_workflow_generic_positive_scenarios(
                     # 2. ResearchAgent -> calls search_documents_tool, returns candidate output
                     [
                         tool_call_response(
-                            "search_documents_tool",
+                            "search_documents",
                             {"query": "baseline proposed accuracy held-out test set", "top_k": 4},
                         ),
                         json_response(
@@ -194,7 +194,7 @@ def test_hybrid_missing_baseline_skips_general_llm_and_preserves_evidence(tmp_pa
                     ],
                     [
                         tool_call_response(
-                            "search_documents_tool",
+                            "search_documents",
                             {"query": "baseline proposed accuracy", "top_k": 4},
                         ),
                         json_response(
@@ -288,7 +288,7 @@ def test_hybrid_failure_modes_rejected_by_phase4_boundary(
                     ],
                     [
                         tool_call_response(
-                            "search_documents_tool",
+                            "search_documents",
                             {"query": "baseline proposed accuracy precision", "top_k": 4},
                         ),
                         json_response(

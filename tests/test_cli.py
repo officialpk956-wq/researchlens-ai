@@ -223,7 +223,7 @@ def test_cli_ask_arithmetic_inventory_json_markup_unicode_and_missing_key(
                 )
             ],
             [
-                tool_call_response("search_documents_tool", {"query": "baseline accuracy"}),
+                tool_call_response("search_documents", {"query": "baseline accuracy"}),
                 json_response(
                     {
                         "sufficient_evidence": True,

@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from agno.models.base import Model
+from agno.tools.function import Function
 from agno.workflow import Router, Step, StepInput, StepOutput, Workflow
 
 from src.agents.coordinator import build_coordinator_prompt, create_coordinator_agent
@@ -816,6 +817,8 @@ def build_workflow(
                 top_k=top_k,
             )
 
+        search_tool = Function.from_callable(search_documents_tool, name="search_documents")
+
         candidate_out: CandidateResearchOutput | None = None
         fallback_used = False
 
@@ -889,7 +892,7 @@ def build_workflow(
                 ctx,
                 lambda m: create_research_agent(
                     m,
-                    search_documents_tool,
+                    search_tool,
                     tool_call_limit=cfg.max_retrieval_attempts,
                 ),
                 prompt,

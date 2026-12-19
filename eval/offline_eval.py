@@ -248,7 +248,7 @@ def run_production_offline_evaluation() -> dict[str, Any]:
                         ],
                         [
                             _tool_msg(
-                                "search_documents_tool",
+                                "search_documents",
                                 {
                                     "query": "baseline classifier accuracy held-out test set",
                                     "top_k": 4,
@@ -301,7 +301,7 @@ def run_production_offline_evaluation() -> dict[str, Any]:
                         ],
                         [
                             _tool_msg(
-                                "search_documents_tool",
+                                "search_documents",
                                 {
                                     "query": (
                                         "baseline classifier achieved 80% proposed classifier "
@@ -382,7 +382,7 @@ def run_production_offline_evaluation() -> dict[str, Any]:
                         ],
                         [
                             _tool_msg(
-                                "search_documents_tool",
+                                "search_documents",
                                 {"query": "author annual salary notes", "top_k": 4},
                             ),
                             _json_msg(
@@ -454,7 +454,7 @@ def run_production_offline_evaluation() -> dict[str, Any]:
                         ],
                         [
                             _tool_msg(
-                                "search_documents_tool",
+                                "search_documents",
                                 {"query": "SYN-BENCH-V1 experiment used 1,000 samples", "top_k": 4},
                             ),
                             _json_msg(
@@ -499,7 +499,7 @@ def run_production_offline_evaluation() -> dict[str, Any]:
                         ],
                         [
                             _tool_msg(
-                                "search_documents_tool",
+                                "search_documents",
                                 {"query": "baseline classifier accuracy 80%", "top_k": 4},
                             ),
                             _json_msg(

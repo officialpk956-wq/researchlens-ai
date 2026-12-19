@@ -110,7 +110,7 @@ def test_real_bge_retrieval_with_native_agno_hybrid_workflow(tmp_path: Path) -> 
                     ],
                     [
                         tool_call_response(
-                            "search_documents_tool",
+                            "search_documents",
                             {
                                 "query": (
                                     "baseline and proposed classifier accuracy on held-out test set"

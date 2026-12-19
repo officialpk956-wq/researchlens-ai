@@ -9,6 +9,7 @@ from typing import Any
 
 from agno.agent import Agent
 from agno.models.base import Model
+from agno.tools.function import Function
 from pydantic import BaseModel, Field
 
 from src.agents.prompts import RESEARCH_AGENT_INSTRUCTIONS
@@ -17,12 +18,18 @@ from src.schemas import CandidateResearchOutput, RetrievalResult
 
 def create_research_agent(
     model: Model,
-    search_tool: Callable[..., dict[str, Any]] | None,
+    search_tool: Callable[..., dict[str, Any]] | Function | None,
     *,
     tool_call_limit: int = 2,
 ) -> Agent:
     """Create the Agno Research Agent with ONLY ``search_documents`` (no calculator/lookup/SQL)."""
-    tools = [search_tool] if search_tool is not None else []
+    tools: list[Any] = []
+    if search_tool is not None:
+        tools = [
+            search_tool
+            if isinstance(search_tool, Function)
+            else Function.from_callable(search_tool, name="search_documents")
+        ]
     return Agent(
         name="ResearchAgent",
         model=model,

@@ -135,3 +135,20 @@ REM Priority 3: Local AgentOS for browser Control Plane verification (http://127
 - Targeted live rerun of the 3 previously failed cases (`E05`, `E07`, `E10`) with `nvidia/nemotron-3.5-super-vl:free` (max budget: **`15` requests**; `REQUEST_TIMEOUT=60`).
 - Localhost AgentOS browser Control Plane verification (`os.agno.com`).
 
+---
+
+## 9. Groq Live Integration Diagnostic (`openai/gpt-oss-120b`, Commit `9585b4c`)
+
+> **Classification:** Provider-integration diagnostic — **not** a retrieval or model-quality score.
+
+### Observed Live Result (`eval/results/end_to_end_groq_targeted.json`, `5/15` HTTP requests)
+- **Authentication:** Groq free-plan authentication succeeded (`openai/gpt-oss-120b`).
+- **`E07` (ambiguous clarification):** **Passed live** (deterministic clarification guard engaged cleanly).
+- **`E05` (hybrid) & `E10` (document):** Both routed accurately (`hybrid` and `document`), then failed before retrieval with Groq HTTP 400 `tool_use_failed`:
+  `"attempted to call tool 'search_documents' which was not in request.tools"`.
+
+### Root Cause & Fix
+- **Root cause:** The nested callable in `src/workflow.py` was named `search_documents_tool`, so Agno advertised `search_documents_tool` in `request.tools`, whereas Research Agent prompts instructed the model to call `search_documents`. Groq strictly validates called tool names against `request.tools`.
+- **Fix:** Wrapped the Research Agent retrieval callable with Agno's verified `Function.from_callable(..., name="search_documents")` in `src/workflow.py` and `src/agents/retriever_agent.py` (preserving exact least-privilege permissions and `query`, `document_ids`, `filenames`, `top_k` schema). Refined `classify_provider_exception()` so Groq `tool_use_failed` caused by unavailable native tool calling maps to `unsupported_tool_calling` (running deterministic fallback on the same provider without cross-provider fallback), while tool-name/argument defects remain non-availability errors.
+
+

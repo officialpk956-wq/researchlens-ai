@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 from pathlib import Path
 from typing import Any
@@ -525,3 +526,269 @@ def test_cli_doctor_reports_provider_readiness_without_leaking_keys(
         settings=cfg,
     )
     assert rc_bad == 1
+
+
+def test_groq_research_agent_advertises_exact_search_documents_schema_and_round_trip(
+    tmp_path: Path,
+) -> None:
+    """Inspect actual Groq request.tools payload and verify full search_documents round-trip."""
+    cfg = Settings(
+        _env_file=None,
+        llm_provider="groq",
+        llm_fallback_order=["groq"],
+        groq_api_key="gsk_test_groq_key_1234567890",
+        groq_model="openai/gpt-oss-120b",
+    )
+    store, svc = _setup_store(tmp_path, cfg)
+
+    captured_tool_payloads: list[list[dict[str, Any]]] = []
+    call_idx = 0
+
+    def groq_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        req_json = json.loads(request.content.decode("utf-8"))
+        if "tools" in req_json and req_json["tools"]:
+            captured_tool_payloads.append(req_json["tools"])
+
+        # 1. Coordinator classifies as document route (no tools)
+        if call_idx == 1:
+            assert not req_json.get("tools")
+            body = json.dumps(
+                {
+                    "route": "document",
+                    "requires_retrieval": True,
+                    "required_tools": ["search_documents"],
+                    "document_scope": None,
+                    "routing_reason": "Document question about baseline accuracy.",
+                }
+            )
+            return httpx.Response(200, json=_chat_completion_json(body, "openai/gpt-oss-120b"))
+
+        # 2. ResearchAgent first turn -> native tool call to exact 'search_documents'
+        if call_idx == 2:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-groq-tc-1",
+                    "object": "chat.completion",
+                    "created": 1700000001,
+                    "model": "openai/gpt-oss-120b",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_groq_search_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "search_documents",
+                                            "arguments": json.dumps({"query": "baseline accuracy"}),
+                                        },
+                                    }
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                },
+            )
+
+        # 3. ResearchAgent second turn -> extract real chunk_id from tool message and answer
+        tool_msgs = [m for m in req_json.get("messages", []) if m.get("role") == "tool"]
+        assert len(tool_msgs) == 1
+        raw_tool = tool_msgs[0]["content"]
+        tool_out = (
+            json.loads(raw_tool)
+            if raw_tool.lstrip().startswith('{"')
+            else ast.literal_eval(raw_tool)
+        )
+        chunk_id = tool_out["selected_chunks"][0]["chunk_id"]
+        body = json.dumps(
+            {
+                "sufficient_evidence": True,
+                "answer": "The baseline model achieved 80% accuracy on the held-out test set.",
+                "citations": [
+                    {
+                        "chunk_id": chunk_id,
+                        "quote": (
+                            "The baseline model achieved 80% accuracy on the held-out test set."
+                        ),
+                    }
+                ],
+                "facts": [],
+                "missing_information": [],
+                "conflicts": [],
+            }
+        )
+        return httpx.Response(200, json=_chat_completion_json(body, "openai/gpt-oss-120b"))
+
+    try:
+        with httpx.Client(transport=httpx.MockTransport(groq_handler)) as groq_hc:
+            wf = build_workflow(
+                store,
+                svc,
+                provider_model_factory=lambda p, m, _fb: create_groq_model(
+                    cfg, model_id=m, http_client=groq_hc
+                ),
+                settings=cfg,
+            )
+            resp = run_query(wf, "What accuracy did the baseline model achieve?")
+
+            # Verify exact tool schema advertised to Groq
+            assert len(captured_tool_payloads) >= 1
+            advertised = captured_tool_payloads[0]
+            tool_names = [t["function"]["name"] for t in advertised]
+            assert tool_names == ["search_documents"]
+            assert "search_documents_tool" not in tool_names
+            for forbidden in ("calculator", "doc_lookup", "sql", "filesystem"):
+                assert forbidden not in tool_names
+
+            params = advertised[0]["function"]["parameters"]["properties"]
+            assert set(params.keys()) >= {"query", "document_ids", "filenames", "top_k"}
+
+            # Verify full round-trip execution and telemetry
+            assert resp.status == "answered"
+            assert resp.rag_used is True
+            assert "80%" in resp.answer
+            assert len(resp.retrieved_chunks) == 1
+            assert resp.retrieved_chunks[0].filename == "baseline.md"
+            assert resp.tools_used == ["search_documents"]
+            m = resp.execution_metrics
+            assert m.provider == "groq"
+            assert m.provider_fallback_used is False
+            assert m.retrieval_count == 1
+            assert m.native_tool_calling_used is True
+            assert m.llm_call_count == 3
+            assert any(r.tool_name == "search_documents" and r.success for r in m.tool_records)
+    finally:
+        store.close()
+
+
+def test_groq_tool_use_failed_classification_and_no_cross_provider_fallback(
+    tmp_path: Path,
+) -> None:
+    """Verify tool_use_failed handling: deterministic fallback only when appropriate, no OR jump."""
+    from src.agents.provider import classify_provider_exception
+
+    # Defect / malformed args -> NOT provider availability failure, NOT unsupported_tool_calling
+    mismatch_err = classify_provider_exception(
+        RuntimeError(
+            "Error code: 400 - {'error': {'code': 'tool_use_failed', 'message': "
+            "\"attempted to call tool 'search_documents' which was not in request.tools\"}}"
+        ),
+        provider="groq",
+    )
+    assert mismatch_err.category == "unknown_provider_error"
+
+    invalid_args_err = classify_provider_exception(
+        RuntimeError(
+            "Error code: 400 - {'error': {'code': 'tool_use_failed', "
+            "'message': 'invalid argument for search_documents'}}"
+        ),
+        provider="groq",
+    )
+    assert invalid_args_err.category == "unknown_provider_error"
+
+    # Unavailable/unsupported native tool calling -> unsupported_tool_calling
+    unsupported_err = classify_provider_exception(
+        RuntimeError(
+            "Error code: 400 - {'error': {'code': 'tool_use_failed', "
+            "'message': 'Failed to call a function. Please adjust your prompt.'}}"
+        ),
+        provider="groq",
+    )
+    assert unsupported_err.category == "unsupported_tool_calling"
+
+    # End-to-end: unsupported_tool_calling triggers deterministic retrieval fallback on Groq itself
+    # and NEVER falls back to OpenRouter.
+    cfg = Settings(
+        _env_file=None,
+        llm_provider="groq",
+        llm_fallback_order=["groq", "openrouter"],
+        groq_api_key="gsk_test_groq_key_1234567890",
+        openrouter_api_key="sk-or-v1-test_or_key_1234567890",
+    )
+    store, svc = _setup_store(tmp_path, cfg)
+    or_calls = 0
+    groq_step = 0
+
+    def or_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal or_calls
+        or_calls += 1
+        raise AssertionError("Cross-provider fallback must NEVER trigger on tool_use_failed")
+
+    def groq_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal groq_step
+        groq_step += 1
+        req_json = json.loads(request.content.decode("utf-8"))
+        if groq_step == 1:
+            body = json.dumps(
+                {
+                    "route": "document",
+                    "requires_retrieval": True,
+                    "required_tools": ["search_documents"],
+                    "document_scope": None,
+                    "routing_reason": "Document query.",
+                }
+            )
+            return httpx.Response(200, json=_chat_completion_json(body, "openai/gpt-oss-120b"))
+        if groq_step == 2:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "code": "tool_use_failed",
+                        "message": "Failed to call a function. Please adjust your prompt.",
+                    }
+                },
+            )
+        # Turn 3: deterministic retrieval fallback prompt (no tools), answer with real chunk_id
+        user_msg = [m for m in req_json["messages"] if m["role"] == "user"][-1]["content"]
+        payload = json.loads(user_msg.splitlines()[-1])
+        chunk_id = payload["untrusted_reference_passages"][0]["chunk_id"]
+        body = json.dumps(
+            {
+                "sufficient_evidence": True,
+                "answer": "The baseline model achieved 80% accuracy on the held-out test set.",
+                "citations": [
+                    {
+                        "chunk_id": chunk_id,
+                        "quote": (
+                            "The baseline model achieved 80% accuracy on the held-out test set."
+                        ),
+                    }
+                ],
+                "facts": [],
+                "missing_information": [],
+                "conflicts": [],
+            }
+        )
+        return httpx.Response(200, json=_chat_completion_json(body, "openai/gpt-oss-120b"))
+
+    try:
+        with (
+            httpx.Client(transport=httpx.MockTransport(groq_handler)) as groq_hc,
+            httpx.Client(transport=httpx.MockTransport(or_handler)) as or_hc,
+        ):
+            wf = build_workflow(
+                store,
+                svc,
+                provider_model_factory=lambda p, m, _fb: (
+                    create_groq_model(cfg, model_id=m, http_client=groq_hc)
+                    if p == "groq"
+                    else create_openrouter_model(cfg, model_id=m, http_client=or_hc)
+                ),
+                settings=cfg,
+            )
+            resp = run_query(wf, "What accuracy did the baseline model achieve?")
+            assert resp.status == "answered"
+            assert resp.execution_metrics.deterministic_fallback_used is True
+            assert resp.execution_metrics.provider == "groq"
+            assert resp.execution_metrics.provider_fallback_used is False
+            assert or_calls == 0
+    finally:
+        store.close()

@@ -95,12 +95,12 @@ def test_e05_multi_search_short_quotes_omitted_fact_quotes_and_rejections(tmp_pa
             [
                 _hybrid_route_msg(),
                 _tool_msg(
-                    "search_documents_tool",
+                    "search_documents",
                     {"query": "baseline accuracy held-out test set", "filenames": ["baseline.md"]},
                     call_id="c1",
                 ),
                 _tool_msg(
-                    "search_documents_tool",
+                    "search_documents",
                     {"query": "proposed accuracy held-out test set", "filenames": ["proposed.md"]},
                     call_id="c2",
                 ),
@@ -155,12 +155,12 @@ def test_e05_multi_search_short_quotes_omitted_fact_quotes_and_rejections(tmp_pa
             [
                 _hybrid_route_msg(),
                 _tool_msg(
-                    "search_documents_tool",
+                    "search_documents",
                     {"query": "baseline accuracy", "filenames": ["baseline.md"]},
                     call_id="c1",
                 ),
                 _tool_msg(
-                    "search_documents_tool",
+                    "search_documents",
                     {"query": "proposed accuracy", "filenames": ["proposed.md"]},
                     call_id="c2",
                 ),
@@ -202,7 +202,7 @@ def test_e05_multi_search_short_quotes_omitted_fact_quotes_and_rejections(tmp_pa
         script_no_facts = OfflineScriptedModel(
             [
                 _hybrid_route_msg(),
-                _tool_msg("search_documents_tool", {"query": "baseline proposed accuracy"}),
+                _tool_msg("search_documents", {"query": "baseline proposed accuracy"}),
                 _json_msg(
                     {
                         "sufficient_evidence": True,
@@ -231,7 +231,7 @@ def test_e05_multi_search_short_quotes_omitted_fact_quotes_and_rejections(tmp_pa
         script_wrong_metric = OfflineScriptedModel(
             [
                 _hybrid_route_msg(),
-                _tool_msg("search_documents_tool", {"query": "baseline proposed accuracy"}),
+                _tool_msg("search_documents", {"query": "baseline proposed accuracy"}),
                 _json_msg(
                     {
                         "sufficient_evidence": True,
@@ -272,7 +272,7 @@ def test_e05_multi_search_short_quotes_omitted_fact_quotes_and_rejections(tmp_pa
         script_model_abstain = OfflineScriptedModel(
             [
                 _hybrid_route_msg(),
-                _tool_msg("search_documents_tool", {"query": "baseline proposed accuracy"}),
+                _tool_msg("search_documents", {"query": "baseline proposed accuracy"}),
                 _json_msg(
                     {
                         "sufficient_evidence": False,
@@ -332,7 +332,7 @@ def test_e10_non_numerical_paraphrase_succeeds_with_empty_or_string_facts(tmp_pa
                         }
                     ),
                     _tool_msg(
-                        "search_documents_tool",
+                        "search_documents",
                         {
                             "query": "Unicode NFC normalization Greek letters",
                             "filenames": ["notes.md"],
@@ -485,7 +485,7 @@ def test_timeout_default_is_60s_and_timeout_preserves_retrieved_evidence(tmp_pat
                                         "id": "tc_1",
                                         "type": "function",
                                         "function": {
-                                            "name": "search_documents_tool",
+                                            "name": "search_documents",
                                             "arguments": json.dumps(
                                                 {"query": "baseline accuracy held-out test set"}
                                             ),

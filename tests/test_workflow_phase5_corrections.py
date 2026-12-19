@@ -206,7 +206,7 @@ def _run_doc_case(
                     )
                 ],
                 [
-                    tool_call_response("search_documents_tool", {"query": query, "top_k": 4}),
+                    tool_call_response("search_documents", {"query": query, "top_k": 4}),
                     json_response(candidate_payload),
                 ],
             ]
@@ -451,7 +451,7 @@ def test_defect_b_answer_level_grounding_and_partial_evidence_cases(tmp_path: Pa
                     ],
                     [
                         tool_call_response(
-                            "search_documents_tool", {"query": "baseline proposed accuracy"}
+                            "search_documents", {"query": "baseline proposed accuracy"}
                         ),
                         json_response(
                             {

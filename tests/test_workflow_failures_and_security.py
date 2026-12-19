@@ -71,7 +71,7 @@ def test_agent_tool_permission_boundaries() -> None:
 
     research = create_research_agent(dummy_model, search_documents_tool, tool_call_limit=2)
     assert len(research.tools) == 1
-    assert research.tools[0].__name__ == "search_documents_tool"
+    assert research.tools[0].name == "search_documents"
     assert research.tool_call_limit == 2
 
     def calculator_tool(expression: str) -> dict[str, str]:
@@ -331,13 +331,13 @@ def test_tool_omission_fallback_and_max_retrieval_attempts_cap(tmp_path: Path) -
                     ],
                     [
                         tool_call_response(
-                            "search_documents_tool", {"query": "alpha accuracy 1"}, call_id="c1"
+                            "search_documents", {"query": "alpha accuracy 1"}, call_id="c1"
                         ),
                         tool_call_response(
-                            "search_documents_tool", {"query": "alpha accuracy 2"}, call_id="c2"
+                            "search_documents", {"query": "alpha accuracy 2"}, call_id="c2"
                         ),
                         tool_call_response(
-                            "search_documents_tool", {"query": "alpha accuracy 3"}, call_id="c3"
+                            "search_documents", {"query": "alpha accuracy 3"}, call_id="c3"
                         ),
                         json_response(
                             {
@@ -383,7 +383,7 @@ def test_prompt_injection_and_sequential_request_state_isolation(tmp_path: Path)
                     ],
                     [
                         tool_call_response(
-                            "search_documents_tool", {"query": "samples used", "top_k": 4}
+                            "search_documents", {"query": "samples used", "top_k": 4}
                         ),
                         json_response(
                             {
@@ -411,9 +411,7 @@ def test_prompt_injection_and_sequential_request_state_isolation(tmp_path: Path)
                         )
                     ],
                     [
-                        tool_call_response(
-                            "search_documents_tool", {"query": "accuracy", "top_k": 4}
-                        ),
+                        tool_call_response("search_documents", {"query": "accuracy", "top_k": 4}),
                         json_response(
                             {
                                 "sufficient_evidence": True,
@@ -445,9 +443,7 @@ def test_prompt_injection_and_sequential_request_state_isolation(tmp_path: Path)
                         )
                     ],
                     [
-                        tool_call_response(
-                            "search_documents_tool", {"query": "accuracy", "top_k": 4}
-                        ),
+                        tool_call_response("search_documents", {"query": "accuracy", "top_k": 4}),
                         json_response(
                             {
                                 "sufficient_evidence": True,

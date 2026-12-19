@@ -260,7 +260,7 @@ def test_document_route_and_scope_matrix_all_ten_cases(tmp_path: Path) -> None:
                         ],
                         [
                             tool_call_response(
-                                "search_documents_tool",
+                                "search_documents",
                                 {"query": f"{expected_doc} accuracy", "top_k": 4},
                             ),
                             json_response(
