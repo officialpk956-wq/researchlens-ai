@@ -13,10 +13,11 @@ Uses native Agno ``Groq`` (``agno.models.groq.Groq``) and ``OpenRouter``
 from __future__ import annotations
 
 import json
+import math
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, TypeVar
 
@@ -88,6 +89,50 @@ FALLBACK_ELIGIBLE_CATEGORIES: frozenset[str] = frozenset(
 )
 
 _SECRET_PATTERN = re.compile(r"(?:sk-or-[A-Za-z0-9_-]{8,}|gsk_[A-Za-z0-9_-]{8,})")
+MAX_RETRY_AFTER_SECONDS = 30.0
+_RETRY_AFTER_TEXT_RE = re.compile(
+    r"(?:try\s+again\s+in|retry\s+after)\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?)?\b",
+    re.IGNORECASE,
+)
+
+
+def _parse_retry_after_value(raw: object) -> float | None:
+    """Parse a positive finite Retry-After numeric value in seconds; reject malformed values."""
+    if raw is None:
+        return None
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return val
+
+
+def _extract_retry_after_seconds(exc: Exception, msg: str) -> float | None:
+    """Extract Retry-After seconds from HTTP headers (including wrapped __cause__) or body text."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        resp = getattr(cur, "response", None)
+        headers = getattr(resp, "headers", None)
+        if isinstance(headers, Mapping) or hasattr(headers, "get"):
+            raw_ra = headers.get("retry-after") or headers.get("Retry-After")
+            parsed = _parse_retry_after_value(raw_ra)
+            if parsed is not None:
+                return parsed
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+
+    match = _RETRY_AFTER_TEXT_RE.search(msg)
+    if match:
+        val = _parse_retry_after_value(match.group(1))
+        if val is not None:
+            unit = (match.group(2) or "s").lower()
+            if unit.startswith("ms") or unit.startswith("milli"):
+                return val / 1000.0
+            return val
+    return None
 
 
 def redact_secrets(text: str) -> str:
@@ -198,19 +243,9 @@ def classify_provider_exception(
         resp = getattr(exc, "response", None)
         status_code = getattr(resp, "status_code", None)
 
-    retry_after: float | None = None
-    resp = getattr(exc, "response", None)
-    headers = getattr(resp, "headers", None)
-    if isinstance(headers, dict):
-        raw_ra = headers.get("retry-after") or headers.get("Retry-After")
-        if raw_ra is not None:
-            try:
-                retry_after = max(0.0, float(raw_ra))
-            except ValueError:
-                retry_after = None
-
     msg = redact_secrets(str(exc) or type(exc).__name__)
     low = msg.lower()
+    retry_after = _extract_retry_after_seconds(exc, msg)
 
     if "budget exhausted" in low or "budget_exhausted" in low:
         return ProviderExecutionError("budget_exhausted", msg)
@@ -353,6 +388,7 @@ class ModelCallTracker:
     deterministic_fallback_used: bool = False
     provider_fallback_used: bool = False
     provider_error_category: ProviderErrorCategory | None = None
+    last_retry_after_seconds: float | None = None
     provider_http_calls: dict[str, int] = field(default_factory=dict)
     fallback_events: list[dict[str, Any]] = field(default_factory=list)
     invocations: list[dict[str, Any]] = field(default_factory=list)
@@ -431,12 +467,19 @@ def instrument_model_for_tracking(
         if budget is not None:
             budget.consume(1)
         tracker.llm_call_count += 1
+        tracker.last_retry_after_seconds = None
         if provider_name:
             tracker.provider_http_calls[provider_name] = (
                 tracker.provider_http_calls.get(provider_name, 0) + 1
             )
         t0 = time.perf_counter()
-        response = original_invoke(*args, **kwargs)
+        try:
+            response = original_invoke(*args, **kwargs)
+        except Exception as exc:
+            ra = _extract_retry_after_seconds(exc, str(exc))
+            if ra is not None:
+                tracker.last_retry_after_seconds = ra
+            raise
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if getattr(response, "tool_calls", None):
             tracker.native_tool_calling_used = True
@@ -611,6 +654,12 @@ def run_agent_for_schema(
                 return out
             except Exception as exc:  # noqa: BLE001
                 classified = classify_provider_exception(exc, provider=provider)
+                if (
+                    classified.retry_after_seconds is None
+                    and tracker.last_retry_after_seconds is not None
+                ):
+                    classified.retry_after_seconds = tracker.last_retry_after_seconds
+                tracker.last_retry_after_seconds = None
                 tracker.provider_error_category = classified.category
                 if (
                     classified.category in _NON_RETRYABLE_CATEGORIES
@@ -620,18 +669,29 @@ def run_agent_for_schema(
                     raise classified from exc
                 attempt += 1
                 tracker.provider_retry_count += 1
-                delay = (
-                    min(classified.retry_after_seconds, 2.0)
-                    if classified.retry_after_seconds is not None
-                    else min(0.25 * (2 ** (attempt - 1)), 2.0)
-                )
-                if deadline_monotonic is not None:
-                    remaining = deadline_monotonic - time.monotonic()
-                    if remaining <= 0:
-                        raise ProviderExecutionError(
-                            "timeout", "Overall request deadline exceeded during retry."
-                        ) from exc
-                    delay = min(delay, max(0.0, remaining * 0.5))
+                if classified.retry_after_seconds is not None:
+                    delay = min(classified.retry_after_seconds, MAX_RETRY_AFTER_SECONDS)
+                    if deadline_monotonic is not None:
+                        remaining = deadline_monotonic - time.monotonic()
+                        if remaining <= 0 or delay >= remaining:
+                            timeout_err = ProviderExecutionError(
+                                "timeout",
+                                "Overall request deadline cannot accommodate provider "
+                                f"Retry-After delay ({delay:.2f}s).",
+                            )
+                            tracker.provider_error_category = timeout_err.category
+                            raise timeout_err from exc
+                else:
+                    delay = min(0.25 * (2 ** (attempt - 1)), 2.0)
+                    if deadline_monotonic is not None:
+                        remaining = deadline_monotonic - time.monotonic()
+                        if remaining <= 0:
+                            timeout_err = ProviderExecutionError(
+                                "timeout", "Overall request deadline exceeded during retry."
+                            )
+                            tracker.provider_error_category = timeout_err.category
+                            raise timeout_err from exc
+                        delay = min(delay, max(0.0, remaining * 0.5))
                 if delay > 0:
                     sleep_fn(delay)
 

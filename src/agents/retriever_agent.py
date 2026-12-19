@@ -9,11 +9,17 @@ from typing import Any
 
 from agno.agent import Agent
 from agno.models.base import Model
+from agno.models.groq import Groq
 from agno.tools.function import Function
 from pydantic import BaseModel, Field
 
 from src.agents.prompts import RESEARCH_AGENT_INSTRUCTIONS
 from src.schemas import CandidateResearchOutput, RetrievalResult
+
+
+def is_groq_model(model: Model) -> bool:
+    """Return True iff ``model`` is an Agno Groq adapter instance."""
+    return isinstance(model, Groq)
 
 
 def create_research_agent(
@@ -22,7 +28,13 @@ def create_research_agent(
     *,
     tool_call_limit: int = 2,
 ) -> Agent:
-    """Create the Agno Research Agent with ONLY ``search_documents`` (no calculator/lookup/SQL)."""
+    """Create the Agno Research Agent with ONLY ``search_documents`` (no calculator/lookup/SQL).
+
+    For Agno ``Groq`` models, enables Agno JSON-mode structured output
+    (``output_schema=CandidateResearchOutput, use_json_mode=True``) so Groq uses normal
+    tool calling for ``search_documents`` and returns the final structured result as a
+    JSON object rather than inventing an unregistered ``candidate_output`` tool call.
+    """
     tools: list[Any] = []
     if search_tool is not None:
         tools = [
@@ -30,15 +42,19 @@ def create_research_agent(
             if isinstance(search_tool, Function)
             else Function.from_callable(search_tool, name="search_documents")
         ]
-    return Agent(
-        name="ResearchAgent",
-        model=model,
-        instructions=list(RESEARCH_AGENT_INSTRUCTIONS),
-        tools=tools,
-        tool_call_limit=max(1, tool_call_limit),
-        markdown=False,
-        telemetry=False,
-    )
+    agent_kwargs: dict[str, Any] = {
+        "name": "ResearchAgent",
+        "model": model,
+        "instructions": list(RESEARCH_AGENT_INSTRUCTIONS),
+        "tools": tools,
+        "tool_call_limit": max(1, tool_call_limit),
+        "markdown": False,
+        "telemetry": False,
+    }
+    if is_groq_model(model):
+        agent_kwargs["output_schema"] = CandidateResearchOutput
+        agent_kwargs["use_json_mode"] = True
+    return Agent(**agent_kwargs)
 
 
 def build_research_prompt(
@@ -46,8 +62,25 @@ def build_research_prompt(
     *,
     is_hybrid: bool,
     effective_scope: list[str] | None,
+    use_json_mode: bool = False,
 ) -> str:
     """Build the initial Research Agent prompt instructing tool-first retrieval."""
+    if use_json_mode:
+        # Agno supplies the CandidateResearchOutput JSON schema via output_schema + use_json_mode;
+        # avoid duplicating the full schema here and explicitly forbid invented output tools.
+        payload: dict[str, Any] = {
+            "user_query": query,
+            "requires_numerical_fact_extraction": is_hybrid,
+            "permitted_document_ids": effective_scope,
+        }
+        return (
+            "Call search_documents before answering to retrieve relevant passages from the "
+            "authorized corpus. search_documents is the ONLY available tool — do not call "
+            "candidate_output or any other tool. After retrieval, return your final response "
+            "as a JSON object matching the required schema.\n"
+            f"{json.dumps(payload, separators=(',', ':'))}"
+        )
+
     payload = {
         "user_query": query,
         "requires_numerical_fact_extraction": is_hybrid,

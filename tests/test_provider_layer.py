@@ -542,6 +542,7 @@ def test_groq_research_agent_advertises_exact_search_documents_schema_and_round_
     store, svc = _setup_store(tmp_path, cfg)
 
     captured_tool_payloads: list[list[dict[str, Any]]] = []
+    captured_research_requests: list[dict[str, Any]] = []
     call_idx = 0
 
     def groq_handler(request: httpx.Request) -> httpx.Response:
@@ -550,6 +551,7 @@ def test_groq_research_agent_advertises_exact_search_documents_schema_and_round_
         req_json = json.loads(request.content.decode("utf-8"))
         if "tools" in req_json and req_json["tools"]:
             captured_tool_payloads.append(req_json["tools"])
+            captured_research_requests.append(req_json)
 
         # 1. Coordinator classifies as document route (no tools)
         if call_idx == 1:
@@ -639,13 +641,23 @@ def test_groq_research_agent_advertises_exact_search_documents_schema_and_round_
             resp = run_query(wf, "What accuracy did the baseline model achieve?")
 
             # Verify exact tool schema advertised to Groq
-            assert len(captured_tool_payloads) >= 1
+            assert len(captured_tool_payloads) == 2
             advertised = captured_tool_payloads[0]
             tool_names = [t["function"]["name"] for t in advertised]
             assert tool_names == ["search_documents"]
             assert "search_documents_tool" not in tool_names
+            assert "candidate_output" not in tool_names
             for forbidden in ("calculator", "doc_lookup", "sql", "filesystem"):
                 assert forbidden not in tool_names
+
+            # Verify JSON mode is active on Groq research turns and schema is not duplicated
+            assert captured_research_requests[0].get("response_format") == {"type": "json_object"}
+            assert captured_research_requests[1].get("response_format") == {"type": "json_object"}
+            first_user_msg = [
+                m for m in captured_research_requests[0]["messages"] if m.get("role") == "user"
+            ][-1]["content"]
+            assert "response_schema" not in first_user_msg
+            assert "do not call candidate_output" in first_user_msg.lower()
 
             params = advertised[0]["function"]["parameters"]["properties"]
             assert set(params.keys()) >= {"query", "document_ids", "filenames", "top_k"}
@@ -792,3 +804,227 @@ def test_groq_tool_use_failed_classification_and_no_cross_provider_fallback(
             assert or_calls == 0
     finally:
         store.close()
+
+
+def test_groq_candidate_output_attempt_is_controlled_and_never_falls_back_to_openrouter(
+    tmp_path: Path,
+) -> None:
+    """If Groq attempts an unregistered candidate_output tool, fail cleanly without OR fallback."""
+    cfg = Settings(
+        _env_file=None,
+        llm_provider="groq",
+        llm_fallback_order=["groq", "openrouter"],
+        groq_api_key="gsk_test_groq_key_1234567890",
+        openrouter_api_key="sk-or-v1-test_or_key_1234567890",
+    )
+    store, svc = _setup_store(tmp_path, cfg)
+    or_calls = 0
+    groq_step = 0
+
+    def or_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal or_calls
+        or_calls += 1
+        raise AssertionError("OpenRouter fallback must NEVER trigger for candidate_output defect")
+
+    def groq_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal groq_step
+        groq_step += 1
+        if groq_step == 1:
+            body = json.dumps(
+                {
+                    "route": "document",
+                    "requires_retrieval": True,
+                    "required_tools": ["search_documents"],
+                    "document_scope": None,
+                    "routing_reason": "Document query.",
+                }
+            )
+            return httpx.Response(200, json=_chat_completion_json(body, "openai/gpt-oss-120b"))
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "code": "tool_use_failed",
+                    "message": (
+                        "attempted to call tool 'candidate_output' which was not in request.tools"
+                    ),
+                }
+            },
+        )
+
+    try:
+        with (
+            httpx.Client(transport=httpx.MockTransport(groq_handler)) as groq_hc,
+            httpx.Client(transport=httpx.MockTransport(or_handler)) as or_hc,
+        ):
+            wf = build_workflow(
+                store,
+                svc,
+                provider_model_factory=lambda p, m, _fb: (
+                    create_groq_model(cfg, model_id=m, http_client=groq_hc)
+                    if p == "groq"
+                    else create_openrouter_model(cfg, model_id=m, http_client=or_hc)
+                ),
+                settings=cfg,
+                max_transient_retries=1,
+                sleep_fn=lambda _: None,
+            )
+            resp = run_query(wf, "What accuracy did the baseline model achieve?")
+            assert resp.status == "error"
+            assert resp.execution_metrics.provider_error_category == "unknown_provider_error"
+            assert resp.execution_metrics.provider_fallback_used is False
+            assert resp.execution_metrics.provider == "groq"
+            assert or_calls == 0
+    finally:
+        store.close()
+
+
+def test_retry_after_honors_provider_delay_deadline_bounds_and_http_accounting(
+    tmp_path: Path,
+) -> None:
+    """Verify Retry-After (4.88s) is honored, bounded at 30s, and respects request deadlines."""
+    import time
+
+    from agno.agent import Agent
+
+    from src.agents.provider import (
+        MAX_RETRY_AFTER_SECONDS,
+        ModelCallTracker,
+        instrument_model_for_tracking,
+        run_agent_for_schema,
+    )
+    from src.schemas import GeneralAnswerOutput
+
+    cfg = Settings(
+        _env_file=None,
+        llm_provider="groq",
+        llm_fallback_order=["groq"],
+        groq_api_key="gsk_test_groq_key_1234567890",
+        groq_model="openai/gpt-oss-120b",
+    )
+
+    # 1. Transient TPM 429 with Retry-After: 4.88 -> sleeps ~4.88s (NOT 2.0s), succeeds on retry
+    sleeps_1: list[float] = []
+    http_calls_1 = 0
+
+    def tpm_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal http_calls_1
+        http_calls_1 += 1
+        if http_calls_1 == 1:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "4.88"},
+                json={
+                    "error": {
+                        "message": (
+                            "Rate limit reached for model openai/gpt-oss-120b: "
+                            "Limit 8000, Used 7471, Requested 1180. Please try again in 4.88s."
+                        )
+                    }
+                },
+            )
+        body = json.dumps({"answer": "Recovered after TPM wait.", "calculation_expression": None})
+        return httpx.Response(200, json=_chat_completion_json(body, "openai/gpt-oss-120b"))
+
+    with httpx.Client(transport=httpx.MockTransport(tpm_handler)) as hc1:
+        tracker1 = ModelCallTracker()
+        model1 = instrument_model_for_tracking(
+            create_groq_model(cfg, http_client=hc1), tracker1, provider="groq"
+        )
+        agent1 = Agent(name="TestGen", model=model1, telemetry=False)
+        out1, _ = run_agent_for_schema(
+            agent1,
+            "Answer.",
+            GeneralAnswerOutput,
+            tracker1,
+            max_transient_retries=1,
+            deadline_monotonic=time.monotonic() + 60.0,
+            sleep_fn=sleeps_1.append,
+            provider="groq",
+        )
+        assert out1.answer == "Recovered after TPM wait."
+        assert len(sleeps_1) == 1
+        assert sleeps_1[0] == pytest.approx(4.88, rel=1e-3)
+        assert http_calls_1 == 2
+        assert tracker1.llm_call_count == 2
+        assert tracker1.provider_http_calls == {"groq": 2}
+        assert tracker1.provider_retry_count == 1
+
+    # 2. Retry-After exceeds remaining deadline -> aborts with timeout without sleeping
+    sleeps_2: list[float] = []
+    http_calls_2 = 0
+
+    def deadline_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal http_calls_2
+        http_calls_2 += 1
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "4.88"},
+            json={"error": {"message": "Rate limit reached. Please try again in 4.88s."}},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(deadline_handler)) as hc2:
+        tracker2 = ModelCallTracker()
+        model2 = instrument_model_for_tracking(
+            create_groq_model(cfg, http_client=hc2), tracker2, provider="groq"
+        )
+        agent2 = Agent(name="TestGen", model=model2, telemetry=False)
+        with pytest.raises(ProviderExecutionError) as exc_info:
+            run_agent_for_schema(
+                agent2,
+                "Answer.",
+                GeneralAnswerOutput,
+                tracker2,
+                max_transient_retries=1,
+                deadline_monotonic=time.monotonic() + 1.5,
+                sleep_fn=sleeps_2.append,
+                provider="groq",
+            )
+        assert exc_info.value.category == "timeout"
+        assert sleeps_2 == []
+        assert http_calls_2 == 1
+        assert tracker2.llm_call_count == 1
+
+    # 3. Extreme Retry-After is bounded to MAX_RETRY_AFTER_SECONDS (30s); malformed uses backoff
+    sleeps_3: list[float] = []
+    http_calls_3 = 0
+
+    def extreme_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal http_calls_3
+        http_calls_3 += 1
+        if http_calls_3 == 1:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "9999"},
+                json={"error": {"message": "Rate limit exceeded."}},
+            )
+        if http_calls_3 == 2:
+            return httpx.Response(
+                429,
+                headers={"Retry-After": "not-a-number"},
+                json={"error": {"message": "Rate limit exceeded."}},
+            )
+        body = json.dumps({"answer": "Done.", "calculation_expression": None})
+        return httpx.Response(200, json=_chat_completion_json(body, "openai/gpt-oss-120b"))
+
+    with httpx.Client(transport=httpx.MockTransport(extreme_handler)) as hc3:
+        tracker3 = ModelCallTracker()
+        model3 = instrument_model_for_tracking(
+            create_groq_model(cfg, http_client=hc3), tracker3, provider="groq"
+        )
+        agent3 = Agent(name="TestGen", model=model3, telemetry=False)
+        out3, _ = run_agent_for_schema(
+            agent3,
+            "Answer.",
+            GeneralAnswerOutput,
+            tracker3,
+            max_transient_retries=2,
+            deadline_monotonic=time.monotonic() + 120.0,
+            sleep_fn=sleeps_3.append,
+            provider="groq",
+        )
+        assert out3.answer == "Done."
+        assert sleeps_3[0] == pytest.approx(MAX_RETRY_AFTER_SECONDS, rel=1e-3)
+        assert sleeps_3[1] == pytest.approx(0.5, rel=1e-3)
+        assert http_calls_3 == 3
+        assert tracker3.llm_call_count == 3

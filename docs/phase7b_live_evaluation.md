@@ -151,4 +151,21 @@ REM Priority 3: Local AgentOS for browser Control Plane verification (http://127
 - **Root cause:** The nested callable in `src/workflow.py` was named `search_documents_tool`, so Agno advertised `search_documents_tool` in `request.tools`, whereas Research Agent prompts instructed the model to call `search_documents`. Groq strictly validates called tool names against `request.tools`.
 - **Fix:** Wrapped the Research Agent retrieval callable with Agno's verified `Function.from_callable(..., name="search_documents")` in `src/workflow.py` and `src/agents/retriever_agent.py` (preserving exact least-privilege permissions and `query`, `document_ids`, `filenames`, `top_k` schema). Refined `classify_provider_exception()` so Groq `tool_use_failed` caused by unavailable native tool calling maps to `unsupported_tool_calling` (running deterministic fallback on the same provider without cross-provider fallback), while tool-name/argument defects remain non-availability errors.
 
+---
+
+## 10. Groq Tool-Fix Rerun Diagnostic (`openai/gpt-oss-120b`, Commit `38486f8`)
+
+> **Classification:** Provider-integration diagnostic — **not** a model-quality score.
+
+### Observed Live Result (`eval/results/end_to_end_groq_toolfix_rerun.json`, `9/12` HTTP requests)
+- **Tool registration confirmed live:** Stable `search_documents` registration succeeded; `E05` (routed `hybrid`) and `E10` (routed `document`) progressed past retrieval-tool registration into `ResearchAgent` without any missing-tool error for `search_documents`.
+- **Structured-output mismatch:** After retrieval, Groq interpreted the manually prompted `CandidateResearchOutput` schema as a second function call and failed with HTTP 400 `tool_use_failed`:
+  `"attempted to call tool 'candidate_output' which was not in request.tools"`.
+- **Transient TPM 429:** `E10` also encountered a transient tokens-per-minute limit (`8000` TPM, used `7471`, requested `1180`, retry after `~4.88s`), which is transient rate limiting — **not** daily quota exhaustion. The previous 2-second `Retry-After` cap retried before the 4.88-second window cleared.
+
+### Fixes Implemented
+- **Groq JSON-mode structured output (`src/agents/retriever_agent.py`, `src/workflow.py`):** Enabled `output_schema=CandidateResearchOutput` and `use_json_mode=True` specifically when the model is an Agno `Groq` instance (preserving OpenRouter's verified behavior unchanged), keeping `tools=[search_documents]` as the sole application tool and avoiding duplicate schema injection in `build_research_prompt`.
+- **Honor provider `Retry-After` (`src/agents/provider.py`):** Extracted `Retry-After` from both HTTP response headers (including `httpx.Headers` across Agno exception wrappers) and Groq's `"Please try again in Xs"` body hint, honoring valid delays up to `30s` whenever they fit inside the request deadline while keeping 1:1 HTTP call accounting.
+
+
 

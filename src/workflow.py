@@ -52,6 +52,7 @@ from src.agents.retriever_agent import (
     build_research_fallback_prompt,
     build_research_prompt,
     create_research_agent,
+    is_groq_model,
 )
 from src.calculations import validate_and_execute_grounded_calculation
 from src.config import LLMProvider, Settings, get_settings
@@ -475,7 +476,7 @@ def build_workflow(
     def _run_step_with_provider(
         ctx: RequestContext,
         build_agent: Callable[[Model], Any],
-        prompt: str,
+        prompt: str | Callable[[Model], str],
         schema: type[Any],
     ) -> tuple[Any, Any]:
         """Execute an Agno agent with availability-only provider fallback and loop prevention."""
@@ -486,9 +487,10 @@ def build_workflow(
                 budget=inference_budget,
             )
             agent = build_agent(tracked)
+            resolved_prompt = prompt(tracked) if callable(prompt) else prompt
             return run_agent_for_schema(
                 agent,
-                prompt,
+                resolved_prompt,
                 schema,
                 ctx.tracker,
                 max_repair_attempts=cfg.max_output_repair_attempts,
@@ -531,9 +533,10 @@ def build_workflow(
                     provider=prov,
                 )
                 agent = build_agent(tracked)
+                resolved_prompt = prompt(tracked) if callable(prompt) else prompt
                 result, run_out = run_agent_for_schema(
                     agent,
-                    prompt,
+                    resolved_prompt,
                     schema,
                     ctx.tracker,
                     max_repair_attempts=cfg.max_output_repair_attempts,
@@ -883,11 +886,6 @@ def build_workflow(
             )
 
         try:
-            prompt = build_research_prompt(
-                ctx.query,
-                is_hybrid=is_hybrid,
-                effective_scope=ctx.effective_scope,
-            )
             candidate_out, _ = _run_step_with_provider(
                 ctx,
                 lambda m: create_research_agent(
@@ -895,7 +893,12 @@ def build_workflow(
                     search_tool,
                     tool_call_limit=cfg.max_retrieval_attempts,
                 ),
-                prompt,
+                lambda m: build_research_prompt(
+                    ctx.query,
+                    is_hybrid=is_hybrid,
+                    effective_scope=ctx.effective_scope,
+                    use_json_mode=is_groq_model(m),
+                ),
                 CandidateResearchOutput,
             )
         except ProviderExecutionError as exc:
