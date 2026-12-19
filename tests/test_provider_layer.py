@@ -1,0 +1,527 @@
+"""Offline tests for the free-only Groq + OpenRouter provider layer, fallback policy, and CLI."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from agno.models.groq import Groq
+from agno.models.openrouter import OpenRouter
+from pydantic import ValidationError
+
+import cli
+from eval.end_to_end_eval import run_end_to_end_evaluation
+from eval.model_selection_eval import run_model_selection
+from src.agents.provider import (
+    InferenceBudget,
+    ProviderExecutionError,
+    create_groq_model,
+    create_llm_model,
+    create_openrouter_model,
+    redact_secrets,
+)
+from src.config import (
+    GROQ_FREE_MODEL_ALLOWLIST,
+    Settings,
+    is_allowed_groq_free_model,
+    is_allowed_provider_model,
+)
+from src.rag.chunking import DeterministicTestTokenizer
+from src.rag.embeddings import OfflineHashEmbeddingService
+from src.rag.ingest import ingest
+from src.rag.store import Store
+from src.workflow import build_workflow, run_query
+
+
+def _chat_completion_json(content: str, model: str) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-mock-1",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20},
+    }
+
+
+def _setup_store(tmp_path: Path, cfg: Settings) -> tuple[Store, OfflineHashEmbeddingService]:
+    docs = tmp_path / "docs"
+    docs.mkdir(exist_ok=True)
+    (docs / "baseline.md").write_text(
+        "# Baseline Report\n\nThe baseline model achieved 80% accuracy on the held-out test set.\n",
+        encoding="utf-8",
+    )
+    svc = OfflineHashEmbeddingService(embedding_dimension=cfg.embedding_dimension)
+    store = Store(
+        tmp_path / "kb.duckdb",
+        offline=True,
+        settings=cfg,
+        embedding_model=svc.get_model_identity().storage_model_id,
+        embedding_dimension=cfg.embedding_dimension,
+        load_embedding_model=False,
+    )
+    ingest(
+        store, docs, settings=cfg, tokenizer=DeterministicTestTokenizer(), generate_embeddings=False
+    )
+    store.embed_pending_documents(svc)
+    return store, svc
+
+
+def test_config_defaults_and_fallback_order_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    monkeypatch.delenv("LLM_FALLBACK_ORDER", raising=False)
+    monkeypatch.delenv("GROQ_MODEL", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
+    cfg = Settings(_env_file=None)
+    assert cfg.llm_provider == "groq"
+    assert cfg.llm_fallback_order == ["groq", "openrouter"]
+    assert cfg.groq_model == "openai/gpt-oss-120b"
+    assert cfg.openrouter_fallback_model == "nvidia/nemotron-3.5-super-vl:free"
+    assert cfg.effective_fallback_order() == ["groq", "openrouter"]
+
+    monkeypatch.setenv("LLM_FALLBACK_ORDER", "openrouter,groq,openrouter")
+    cfg2 = Settings(_env_file=None, llm_provider="openrouter")
+    assert cfg2.llm_fallback_order == ["openrouter", "groq"]
+    assert cfg2.effective_fallback_order() == ["openrouter", "groq"]
+
+
+def test_provider_factory_selects_groq_and_openrouter_adapters() -> None:
+    cfg = Settings(
+        _env_file=None,
+        llm_provider="groq",
+        groq_api_key="gsk_test_groq_key_1234567890",
+        groq_model="openai/gpt-oss-120b",
+        openrouter_api_key="sk-or-v1-test_or_key_1234567890",
+        openrouter_model="nvidia/nemotron-3.5-super-vl:free",
+    )
+
+    groq_model = create_llm_model(cfg, provider="groq")
+    assert isinstance(groq_model, Groq)
+    assert groq_model.id == "openai/gpt-oss-120b"
+    assert groq_model.retries == 0
+    assert groq_model.max_retries == 0
+    assert groq_model.base_url is None  # No OpenRouter base_url leaked to Groq
+
+    or_model = create_llm_model(cfg, provider="openrouter")
+    assert isinstance(or_model, OpenRouter)
+    assert or_model.id == "nvidia/nemotron-3.5-super-vl:free"
+    assert or_model.retries == 0
+    assert or_model.max_retries == 0
+    assert or_model.base_url == cfg.openrouter_base_url
+
+
+def test_free_only_policy_rejects_paid_openrouter_and_unapproved_groq_models() -> None:
+    cfg = Settings(
+        _env_file=None,
+        groq_api_key="gsk_test_groq_key_1234567890",
+        openrouter_api_key="sk-or-v1-test_or_key_1234567890",
+    )
+
+    for allowed in GROQ_FREE_MODEL_ALLOWLIST:
+        assert is_allowed_groq_free_model(allowed)
+        assert is_allowed_provider_model("groq", allowed)
+
+    with pytest.raises(ValueError, match="free-only"):
+        create_openrouter_model(cfg, model_id="openai/gpt-4o")
+
+    with pytest.raises(ValueError, match="free-only"):
+        create_groq_model(cfg, model_id="llama-3.3-70b-versatile")
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, groq_model="llama-3.1-8b-instant")
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, llm_provider="ollama")
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, llm_fallback_order="groq,gemini")
+
+
+def test_secrets_redacted_for_both_groq_and_openrouter() -> None:
+    groq_secret = "gsk_SuperSecretGroqKey999999999"
+    or_secret = "sk-or-v1-SuperSecretOpenRouterKey999999"
+    redacted = redact_secrets(f"failed with {groq_secret} and {or_secret}")
+    assert groq_secret not in redacted
+    assert or_secret not in redacted
+    assert redacted.count("[REDACTED]") == 2
+
+    cfg = Settings(
+        _env_file=None,
+        groq_api_key=groq_secret,
+        openrouter_api_key=or_secret,
+    )
+    summary = cfg.safe_summary()
+    assert summary["groq_api_key"] == "[REDACTED]"
+    assert summary["openrouter_api_key"] == "[REDACTED]"
+    assert groq_secret not in json.dumps(summary)
+    assert or_secret not in json.dumps(summary)
+
+    err = ProviderExecutionError("unknown_provider_error", f"leaked {groq_secret}")
+    assert groq_secret not in err.safe_message
+    assert groq_secret not in str(err)
+
+
+def test_groq_daily_quota_falls_back_to_openrouter_with_independent_budgets(
+    tmp_path: Path,
+) -> None:
+    cfg = Settings(
+        _env_file=None,
+        llm_provider="groq",
+        llm_fallback_order=["groq", "openrouter"],
+        groq_api_key="gsk_test_groq_key_1234567890",
+        groq_model="openai/gpt-oss-120b",
+        openrouter_api_key="sk-or-v1-test_or_key_1234567890",
+        openrouter_model="openrouter/free",
+        openrouter_fallback_model="nvidia/nemotron-3.5-super-vl:free",
+    )
+    store, svc = _setup_store(tmp_path, cfg)
+
+    groq_calls = 0
+    or_calls = 0
+
+    def groq_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal groq_calls
+        groq_calls += 1
+        return httpx.Response(
+            429,
+            json={
+                "error": {
+                    "message": "Rate limit reached: tokens per day (TPD) limit exceeded.",
+                    "type": "tokens",
+                }
+            },
+        )
+
+    def or_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal or_calls
+        or_calls += 1
+        if or_calls == 1:
+            body = json.dumps(
+                {
+                    "route": "general",
+                    "requires_retrieval": False,
+                    "required_tools": [],
+                    "document_scope": None,
+                    "routing_reason": "General knowledge question.",
+                }
+            )
+        else:
+            body = json.dumps(
+                {
+                    "answer": "Paris is the capital of France.",
+                    "calculation_expression": None,
+                }
+            )
+        return httpx.Response(
+            200,
+            json=_chat_completion_json(body, "nvidia/nemotron-3.5-super-vl:free"),
+        )
+
+    groq_budget = InferenceBudget(max_requests=5, label="groq")
+    or_budget = InferenceBudget(max_requests=5, label="openrouter")
+
+    try:
+        with (
+            httpx.Client(transport=httpx.MockTransport(groq_handler)) as groq_hc,
+            httpx.Client(transport=httpx.MockTransport(or_handler)) as or_hc,
+        ):
+
+            def prov_factory(prov: str, mid: str, is_fb: bool) -> Any:
+                if prov == "groq":
+                    return create_groq_model(cfg, model_id=mid, http_client=groq_hc)
+                return create_openrouter_model(cfg, model_id=mid, http_client=or_hc)
+
+            wf = build_workflow(
+                store,
+                svc,
+                provider_model_factory=prov_factory,
+                settings=cfg,
+                max_transient_retries=1,
+                sleep_fn=lambda _: None,
+                provider_budgets={"groq": groq_budget, "openrouter": or_budget},
+            )
+            resp = run_query(wf, "What is the capital of France?")
+
+            assert resp.status == "answered"
+            assert "Paris" in resp.answer
+            assert groq_calls == 1  # Daily quota is non-retryable
+            assert or_calls == 2  # Coordinator + GeneralAgent on OpenRouter
+            assert groq_budget.used == 1
+            assert or_budget.used == 2
+            m = resp.execution_metrics
+            assert m.provider == "openrouter"
+            assert m.provider_fallback_used is True
+            assert m.llm_call_count == 3
+            assert m.provider_http_calls == {"groq": 1, "openrouter": 2}
+            assert len(m.fallback_events) == 1
+            ev = m.fallback_events[0]
+            assert ev.source_provider == "groq"
+            assert ev.source_model == "openai/gpt-oss-120b"
+            assert ev.target_provider == "openrouter"
+            assert ev.target_model == "nvidia/nemotron-3.5-super-vl:free"
+            assert ev.error_category == "daily_quota_exhausted"
+            assert ev.http_calls_before_fallback == 1
+            assert ev.final_provider == "openrouter"
+            assert ev.final_model == "nvidia/nemotron-3.5-super-vl:free"
+    finally:
+        store.close()
+
+
+def test_openrouter_quota_failure_is_controlled_and_prevents_fallback_loops(
+    tmp_path: Path,
+) -> None:
+    cfg = Settings(
+        _env_file=None,
+        llm_provider="groq",
+        llm_fallback_order=["groq", "openrouter"],
+        groq_api_key="gsk_test_groq_key_1234567890",
+        openrouter_api_key="sk-or-v1-test_or_key_1234567890",
+    )
+    store, svc = _setup_store(tmp_path, cfg)
+
+    groq_calls = 0
+    or_calls = 0
+
+    def groq_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal groq_calls
+        groq_calls += 1
+        return httpx.Response(
+            429,
+            json={"error": {"message": "requests per day (RPD) exceeded"}},
+        )
+
+    def or_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal or_calls
+        or_calls += 1
+        return httpx.Response(
+            429,
+            json={
+                "error": {
+                    "message": "Rate limit exceeded: free-models-per-day.",
+                    "metadata": {"limit_source": "openrouter_free_tier_daily"},
+                }
+            },
+        )
+
+    try:
+        with (
+            httpx.Client(transport=httpx.MockTransport(groq_handler)) as groq_hc,
+            httpx.Client(transport=httpx.MockTransport(or_handler)) as or_hc,
+        ):
+
+            def prov_factory(prov: str, mid: str, is_fb: bool) -> Any:
+                if prov == "groq":
+                    return create_groq_model(cfg, model_id=mid, http_client=groq_hc)
+                return create_openrouter_model(cfg, model_id=mid, http_client=or_hc)
+
+            wf = build_workflow(
+                store,
+                svc,
+                provider_model_factory=prov_factory,
+                settings=cfg,
+                max_transient_retries=1,
+                sleep_fn=lambda _: None,
+            )
+            resp = run_query(wf, "Explain backpropagation.")
+
+            assert resp.status == "error"
+            assert resp.execution_metrics.provider_error_category == "daily_quota_exhausted"
+            # Strictly 1 call per provider: no retry on daily quota, no fallback loop back to Groq!
+            assert groq_calls == 1
+            assert or_calls == 1
+            assert resp.execution_metrics.llm_call_count == 2
+            assert resp.execution_metrics.provider_http_calls == {"groq": 1, "openrouter": 1}
+            assert len(resp.execution_metrics.fallback_events) == 1
+    finally:
+        store.close()
+
+
+def test_semantic_and_evidence_failures_never_trigger_fallback(tmp_path: Path) -> None:
+    cfg = Settings(
+        _env_file=None,
+        llm_provider="groq",
+        llm_fallback_order=["groq", "openrouter"],
+        groq_api_key="gsk_test_groq_key_1234567890",
+        openrouter_api_key="sk-or-v1-test_or_key_1234567890",
+    )
+    store, svc = _setup_store(tmp_path, cfg)
+
+    or_calls = 0
+
+    def or_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal or_calls
+        or_calls += 1
+        raise AssertionError("OpenRouter fallback must NEVER be called for semantic/evidence fails")
+
+    # Case 1: Invalid citation / unsupported numerical claim -> insufficient_evidence, NO fallback
+    groq_step = 0
+
+    def groq_evidence_fail(_request: httpx.Request) -> httpx.Response:
+        nonlocal groq_step
+        groq_step += 1
+        if groq_step == 1:
+            body = json.dumps(
+                {
+                    "route": "document",
+                    "requires_retrieval": True,
+                    "required_tools": ["search_documents"],
+                    "document_scope": None,
+                    "routing_reason": "Document question.",
+                }
+            )
+        else:
+            body = json.dumps(
+                {
+                    "sufficient_evidence": True,
+                    "answer": "The model achieved 99% accuracy.",
+                    "citations": [{"chunk_id": "nonexistent_chunk", "quote": "99% accuracy"}],
+                    "facts": [],
+                    "missing_information": [],
+                    "conflicts": [],
+                }
+            )
+        return httpx.Response(200, json=_chat_completion_json(body, "openai/gpt-oss-120b"))
+
+    # Case 2: Semantic routing ambiguity -> clarification, NO fallback
+    def groq_semantic_ambig(_request: httpx.Request) -> httpx.Response:
+        body = json.dumps(
+            {
+                "route": "hybrid",
+                "requires_retrieval": True,
+                "required_tools": ["search_documents", "calculator"],
+                "document_scope": None,
+                "routing_reason": "Model selected hybrid for ambiguous query.",
+            }
+        )
+        return httpx.Response(200, json=_chat_completion_json(body, "openai/gpt-oss-120b"))
+
+    try:
+        with (
+            httpx.Client(transport=httpx.MockTransport(groq_evidence_fail)) as groq_hc1,
+            httpx.Client(transport=httpx.MockTransport(groq_semantic_ambig)) as groq_hc2,
+            httpx.Client(transport=httpx.MockTransport(or_handler)) as or_hc,
+        ):
+            wf1 = build_workflow(
+                store,
+                svc,
+                provider_model_factory=lambda p, m, _fb: (
+                    create_groq_model(cfg, model_id=m, http_client=groq_hc1)
+                    if p == "groq"
+                    else create_openrouter_model(cfg, model_id=m, http_client=or_hc)
+                ),
+                settings=cfg,
+            )
+            r1 = run_query(wf1, "What accuracy did the baseline model achieve?")
+            assert r1.status == "insufficient_evidence"
+            assert r1.execution_metrics.provider_fallback_used is False
+            assert r1.execution_metrics.provider == "groq"
+            assert or_calls == 0
+
+            wf2 = build_workflow(
+                store,
+                svc,
+                provider_model_factory=lambda p, m, _fb: (
+                    create_groq_model(cfg, model_id=m, http_client=groq_hc2)
+                    if p == "groq"
+                    else create_openrouter_model(cfg, model_id=m, http_client=or_hc)
+                ),
+                settings=cfg,
+            )
+            r2 = run_query(wf2, "Compare the results and compute the improvement.")
+            assert r2.status == "clarification_needed"
+            assert r2.execution_metrics.provider_fallback_used is False
+            assert or_calls == 0
+    finally:
+        store.close()
+
+
+def test_evaluations_lock_one_provider_and_record_provider_and_model() -> None:
+    cfg = Settings(_env_file=None, groq_api_key=None, openrouter_api_key=None)
+
+    e2e_groq = run_end_to_end_evaluation(
+        provider="groq",
+        model_id="openai/gpt-oss-120b",
+        embedding_backend="fixture",
+        max_requests=15,
+        settings=cfg,
+        case_ids=["E05", "E07", "E10"],
+    )
+    assert e2e_groq["execution_status"] == "blocked_missing_api_key"
+    assert e2e_groq["provider"] == "groq"
+    assert e2e_groq["model"] == "openai/gpt-oss-120b"
+
+    # Cross-provider model rejected before any HTTP call
+    with pytest.raises(ValueError, match="free-only policy"):
+        run_end_to_end_evaluation(
+            provider="groq",
+            model_id="nvidia/nemotron-3.5-super-vl:free",
+            embedding_backend="fixture",
+            settings=cfg,
+        )
+
+    ms_groq = run_model_selection(
+        provider="groq",
+        model_id="openai/gpt-oss-120b",
+        embedding_backend="fixture",
+        settings=cfg,
+    )
+    assert ms_groq["execution_status"] == "blocked_missing_api_key"
+    assert ms_groq["provider"] == "groq"
+    assert ms_groq["model"] == "openai/gpt-oss-120b"
+
+    # Mixing Groq and OpenRouter models in one evaluation is rejected
+    with pytest.raises(ValueError, match="mix providers|free-only"):
+        run_model_selection(
+            candidate_ids=["openai/gpt-oss-120b", "nvidia/nemotron-3.5-super-vl:free"],
+            embedding_backend="fixture",
+            settings=cfg,
+        )
+
+
+def test_cli_doctor_reports_provider_readiness_without_leaking_keys(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    groq_secret = "gsk_DoctorSecretKey9876543210"
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    cfg = Settings(
+        _env_file=None,
+        llm_provider="groq",
+        groq_api_key=groq_secret,
+        groq_model="openai/gpt-oss-120b",
+        database_path=tmp_path / "kb.duckdb",
+        agno_database_path=tmp_path / "agno.db",
+    )
+
+    rc = cli.main(["doctor", "--json", "--provider", "groq"], settings=cfg)
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert groq_secret not in out
+    payload = json.loads(out)
+    by_comp = {row["component"]: row for row in payload["checks"]}
+    assert by_comp["Provider selected"]["status"] == "READY"
+    assert "groq" in by_comp["Provider selected"]["detail"]
+    assert by_comp["Model permitted"]["status"] == "READY"
+    assert "openai/gpt-oss-120b" in by_comp["Model permitted"]["detail"]
+    assert by_comp["Adapter import"]["status"] == "READY"
+    assert by_comp["Provider key"]["status"] == "READY"
+    assert by_comp["Provider ready"]["status"] == "READY"
+
+    # Reject unapproved model via CLI --model before any execution
+    rc_bad = cli.main(
+        ["doctor", "--provider", "groq", "--model", "llama-3.3-70b-versatile"],
+        settings=cfg,
+    )
+    assert rc_bad == 1

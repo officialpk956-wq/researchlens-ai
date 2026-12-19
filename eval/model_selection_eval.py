@@ -33,13 +33,23 @@ from src.agents.provider import (
     InferenceBudget,
     ModelCallTracker,
     ProviderExecutionError,
-    create_openrouter_model,
+    create_llm_model,
     instrument_model_for_tracking,
     redact_secrets,
     run_agent_for_schema,
 )
 from src.agents.retriever_agent import build_research_prompt, create_research_agent
-from src.config import ROOT, Settings, get_settings, is_allowed_free_model
+from src.config import (
+    ALLOWED_LLM_PROVIDERS,
+    GROQ_FREE_MODEL_ALLOWLIST,
+    ROOT,
+    LLMProvider,
+    Settings,
+    get_settings,
+    is_allowed_free_model,
+    is_allowed_groq_free_model,
+    is_allowed_provider_model,
+)
 from src.rag.chunking import DeterministicTestTokenizer, load_hf_tokenizer
 from src.rag.embeddings import (
     BGEEmbeddingService,
@@ -132,14 +142,21 @@ def evaluate_fast_paths(fast_path_checks: list[dict[str, Any]]) -> dict[str, Any
 
 def _make_live_factory(
     settings: Settings,
+    provider: LLMProvider,
     *,
     http_client: Any | None = None,
 ) -> ModelFactoryForId:
     def _factory(model_id: str) -> Model:
-        if not is_allowed_free_model(model_id):
-            raise ValueError(f"Model {model_id!r} violates free-only policy.")
-        cand_cfg = settings.model_copy(update={"openrouter_model": model_id})
-        return create_openrouter_model(cand_cfg, http_client=http_client)
+        if not is_allowed_provider_model(provider, model_id):
+            raise ValueError(
+                f"Model {model_id!r} violates free-only policy for provider {provider!r}."
+            )
+        return create_llm_model(
+            settings,
+            provider=provider,
+            model_id=model_id,
+            http_client=http_client,
+        )
 
     return _factory
 
@@ -592,6 +609,8 @@ def select_best_candidate(candidate_reports: list[dict[str, Any]]) -> dict[str, 
 
 def run_model_selection(
     *,
+    provider: LLMProvider | None = None,
+    model_id: str | None = None,
     dataset_path: Path = ROOT / "eval" / "model_selection_queries.json",
     docs_dir: Path = ROOT / "data" / "sample_docs",
     candidate_ids: list[str] | None = None,
@@ -605,20 +624,56 @@ def run_model_selection(
     checkpoint_path: Path | None = None,
     emit_progress: bool = False,
 ) -> dict[str, Any]:
-    """Execute bounded model-selection evaluation and return a structured report."""
+    """Execute bounded single-provider model-selection evaluation (never mixes providers)."""
     cfg = settings or get_settings()
     raw = json.loads(dataset_path.read_text(encoding="utf-8"))
     dataset_sha256 = hashlib.sha256(dataset_path.read_bytes()).hexdigest()
 
     fast_path_summary = evaluate_fast_paths(raw["fast_path_checks"])
 
-    candidates: list[dict[str, Any]] = list(raw["candidate_models"])
-    if candidate_ids is not None:
-        known = {c["id"]: c for c in candidates}
-        candidates = []
-        for mid in candidate_ids:
-            if not is_allowed_free_model(mid):
-                raise ValueError(f"Model {mid!r} violates the free-only policy.")
+    explicit_ids: list[str] | None = None
+    if model_id is not None:
+        explicit_ids = [model_id.strip()]
+    elif candidate_ids is not None:
+        explicit_ids = [m.strip() for m in candidate_ids]
+
+    if provider is not None:
+        norm_prov = provider.strip().lower()
+        if norm_prov not in ALLOWED_LLM_PROVIDERS:
+            raise ValueError(
+                f"Unsupported provider {provider!r}. Allowed: {', '.join(ALLOWED_LLM_PROVIDERS)}."
+            )
+        chosen_provider: LLMProvider = norm_prov  # type: ignore[assignment]
+    elif explicit_ids:
+        all_groq = all(is_allowed_groq_free_model(m) for m in explicit_ids)
+        all_or = all(is_allowed_free_model(m) for m in explicit_ids)
+        if all_groq and not all_or:
+            chosen_provider = "groq"
+        elif all_or and not all_groq:
+            chosen_provider = "openrouter"
+        else:
+            raise ValueError(
+                "Candidate models violate free-only policy or mix providers; specify --provider "
+                "and approved models for a single provider."
+            )
+    else:
+        chosen_provider = "openrouter"
+
+    locked_cfg = cfg.model_copy(
+        update={
+            "llm_provider": chosen_provider,
+            "llm_fallback_order": [chosen_provider],
+        }
+    )
+
+    if explicit_ids is not None:
+        known = {c["id"]: c for c in raw["candidate_models"]}
+        candidates: list[dict[str, Any]] = []
+        for mid in explicit_ids:
+            if not is_allowed_provider_model(chosen_provider, mid):
+                raise ValueError(
+                    f"Model {mid!r} violates the free-only policy for provider {chosen_provider!r}."
+                )
             candidates.append(
                 known.get(
                     mid,
@@ -628,17 +683,23 @@ def run_model_selection(
                     },
                 )
             )
+    elif chosen_provider == "groq":
+        candidates = [{"id": mid, "kind": "explicit_free"} for mid in GROQ_FREE_MODEL_ALLOWLIST]
+    else:
+        candidates = list(raw["candidate_models"])
 
     # Check live credential availability when no mock/scripted factory is injected.
     if model_factory_for_id is None:
         try:
-            cfg.require_openrouter_api_key()
+            locked_cfg.require_provider_api_key(chosen_provider)
         except (ValueError, RuntimeError) as exc:
             return {
                 "execution_status": "blocked_missing_api_key",
                 "blocker": redact_secrets(str(exc)),
                 "evaluated_commit": _git_commit(),
                 "environment": _env_info(),
+                "provider": chosen_provider,
+                "model": candidates[0]["id"] if len(candidates) == 1 else None,
                 "dataset_version": raw["dataset_version"],
                 "dataset_sha256": dataset_sha256,
                 "selection_criteria": raw["selection_criteria"],
@@ -650,6 +711,7 @@ def run_model_selection(
                 "fast_path_evaluation": fast_path_summary,
                 "candidates": [
                     {
+                        "provider": chosen_provider,
                         "model_id": c["id"],
                         "kind": c.get("kind", "explicit_free"),
                         "availability": "blocked_missing_api_key",
@@ -664,11 +726,13 @@ def run_model_selection(
                 ],
                 "selection_decision": {
                     "selected_model": None,
-                    "reason": "Blocked: OPENROUTER_API_KEY is not configured.",
+                    "reason": (
+                        f"Blocked: API key for provider '{chosen_provider}' is not configured."
+                    ),
                 },
             }
 
-    factory = model_factory_for_id or _make_live_factory(cfg)
+    factory = model_factory_for_id or _make_live_factory(locked_cfg, chosen_provider)
     total_budget = InferenceBudget(max_requests=max_requests, label="model_selection_total")
 
     if embedding_backend == "fixture":
@@ -725,6 +789,7 @@ def run_model_selection(
                     )
                 )
                 c_done = cand_reports[-1]
+                c_done["provider"] = chosen_provider
                 if c_done.get("aborted_reason") in _ABORT_RUN_ERRORS:
                     run_abort_reason = str(c_done["aborted_reason"])
                 if emit_progress:
@@ -745,6 +810,8 @@ def run_model_selection(
                         ),
                         "evaluated_commit": _git_commit(),
                         "environment": _env_info(),
+                        "provider": chosen_provider,
+                        "model": candidates[0]["id"] if len(candidates) == 1 else None,
                         "dataset_version": raw["dataset_version"],
                         "dataset_sha256": dataset_sha256,
                         "selection_criteria": raw["selection_criteria"],
@@ -764,6 +831,8 @@ def run_model_selection(
         "execution_status": "completed",
         "evaluated_commit": _git_commit(),
         "environment": _env_info(),
+        "provider": chosen_provider,
+        "model": candidates[0]["id"] if len(candidates) == 1 else None,
         "dataset_version": raw["dataset_version"],
         "dataset_sha256": dataset_sha256,
         "selection_criteria": raw["selection_criteria"],
@@ -781,6 +850,17 @@ def run_model_selection(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="ResearchLens Phase 7B free-model selection.")
+    parser.add_argument(
+        "--provider",
+        choices=ALLOWED_LLM_PROVIDERS,
+        default=None,
+        help="Lock evaluation to one free provider (groq or openrouter).",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Evaluate a single approved free model ID for the selected provider.",
+    )
     parser.add_argument("--candidates", nargs="+", default=None)
     parser.add_argument("--backend", choices=("bge", "fixture"), default="bge")
     parser.add_argument("--local-files-only", action="store_true", default=None)
@@ -799,6 +879,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         report = run_model_selection(
+            provider=args.provider,
+            model_id=args.model,
             candidate_ids=args.candidates,
             embedding_backend=args.backend,
             local_files_only=args.local_files_only,

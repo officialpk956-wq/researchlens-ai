@@ -197,7 +197,7 @@ def test_cli_ask_arithmetic_inventory_json_markup_unicode_and_missing_key(
             "--agno-db-path",
             str(os_path),
         ],
-        settings=Settings(openrouter_api_key=None),
+        settings=Settings(_env_file=None, groq_api_key=None, openrouter_api_key=None),
     )
     assert rc_nokey == 1
     out_nokey = capsys.readouterr().out

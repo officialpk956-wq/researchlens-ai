@@ -355,9 +355,9 @@ def test_agentos_http_missing_creds_empty_scope_and_untrusted_payload_rejection(
     runs_log = tmp_path / "runs.jsonl"
     ids = _seed_knowledge_db(kb_path, tmp_path)
 
-    # Scenario 6: Missing OpenRouter API key returns controlled error over HTTP
+    # Scenario 6: Missing API keys returns controlled error over HTTP
     app_nokey, rt_nokey = create_app(
-        settings=Settings(openrouter_api_key=None),
+        settings=Settings(_env_file=None, groq_api_key=None, openrouter_api_key=None),
         knowledge_db_path=kb_path,
         agno_db_path=os_path,
         runs_log_path=runs_log,

@@ -22,7 +22,12 @@ import uvicorn
 from agno.os import AgentOS
 from fastapi import FastAPI
 
-from src.config import Settings
+from src.config import (
+    ALLOWED_LLM_PROVIDERS,
+    Settings,
+    get_settings,
+    is_allowed_provider_model,
+)
 from src.rag.embeddings import EmbeddingService
 from src.runtime import ResearchLensRuntime
 from src.workflow import ModelFactory
@@ -96,9 +101,11 @@ def serve_agentos(
     port: int = 7777,
     local_files_only: bool = False,
     embedding_backend: str = "bge",
+    settings: Settings | None = None,
 ) -> None:
     """Serve the local AgentOS FastAPI application on localhost."""
     fastapi_app, runtime = create_app(
+        settings=settings,
         local_files_only=local_files_only,
         embedding_backend=embedding_backend,
         close_on_shutdown=True,
@@ -114,6 +121,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1", help="Host to bind (default: 127.0.0.1).")
     parser.add_argument("--port", type=int, default=7777, help="Port to bind (default: 7777).")
     parser.add_argument(
+        "--provider",
+        choices=ALLOWED_LLM_PROVIDERS,
+        default=None,
+        help="Primary free LLM provider (groq or openrouter).",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Approved free model ID for the selected provider.",
+    )
+    parser.add_argument(
         "--local-files-only",
         action="store_true",
         help="Load cached BGE weights without contacting Hugging Face Hub.",
@@ -125,11 +143,26 @@ def main(argv: list[str] | None = None) -> int:
         help="Embedding backend (default: bge).",
     )
     args: Any = parser.parse_args(argv)
+    cfg = get_settings()
+    if args.provider or args.model:
+        chosen_provider = args.provider or cfg.llm_provider
+        updates: dict[str, Any] = {"llm_provider": chosen_provider}
+        if args.model:
+            if not is_allowed_provider_model(chosen_provider, args.model):
+                raise ValueError(
+                    f"Model {args.model!r} violates the free-only policy for {chosen_provider!r}."
+                )
+            if chosen_provider == "groq":
+                updates["groq_model"] = args.model
+            else:
+                updates["openrouter_model"] = args.model
+        cfg = cfg.model_copy(update=updates)
     serve_agentos(
         host=args.host,
         port=args.port,
         local_files_only=args.local_files_only,
         embedding_backend=args.backend,
+        settings=cfg,
     )
     return 0
 

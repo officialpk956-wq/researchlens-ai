@@ -29,7 +29,12 @@ from rich.table import Table
 from rich.text import Text
 
 from src.agents.provider import redact_secrets
-from src.config import Settings, get_settings
+from src.config import (
+    ALLOWED_LLM_PROVIDERS,
+    Settings,
+    get_settings,
+    is_allowed_provider_model,
+)
 from src.rag.chunking import DeterministicTestTokenizer, load_hf_tokenizer
 from src.rag.embeddings import BGEEmbeddingService, OfflineHashEmbeddingService
 from src.rag.ingest import ingest, ingest_file
@@ -133,28 +138,99 @@ def _collect_doctor_checks(
             "detail": str(agno_db_path),
         }
     )
+
+    selected_provider = settings.llm_provider
+    selected_model = settings.model_for_provider(selected_provider)
+    fallback_chain = " -> ".join(settings.effective_fallback_order())
+    model_permitted = is_allowed_provider_model(selected_provider, selected_model)
+
+    adapter_ok = False
+    adapter_detail = ""
+    try:
+        if selected_provider == "groq":
+            importlib.import_module("agno.models.groq")
+            groq_mod = importlib.import_module("groq")
+            adapter_ok = True
+            adapter_detail = f"agno.models.groq.Groq (groq {getattr(groq_mod, '__version__', '')})"
+        else:
+            importlib.import_module("agno.models.openrouter")
+            adapter_ok = True
+            adapter_detail = "agno.models.openrouter.OpenRouter"
+    except Exception as exc:  # noqa: BLE001
+        adapter_ok = False
+        adapter_detail = redact_secrets(str(exc))
+
+    has_selected_key = settings.resolve_provider_api_key(selected_provider) is not None
+    has_groq_key = settings.resolve_groq_api_key() is not None
+    has_or_key = settings.resolve_openrouter_api_key() is not None
+    provider_ready = adapter_ok and model_permitted and has_selected_key
+
     checks.append(
         {
-            "component": "Configured LLM model",
+            "component": "Provider selected",
             "status": "READY",
-            "detail": settings.openrouter_model,
+            "detail": f"{selected_provider} (fallback order: {fallback_chain})",
         }
     )
-
-    has_key = False
-    try:
-        settings.require_openrouter_api_key()
-        has_key = True
-    except (ValueError, RuntimeError):
-        has_key = False
-
+    checks.append(
+        {
+            "component": "Model permitted",
+            "status": "READY" if model_permitted else "BLOCKED",
+            "detail": (
+                f"{selected_model} (free-only policy compliant)"
+                if model_permitted
+                else f"{selected_model} (rejected by free-only policy)"
+            ),
+        }
+    )
+    checks.append(
+        {
+            "component": "Adapter import",
+            "status": "READY" if adapter_ok else "MISSING",
+            "detail": adapter_detail,
+        }
+    )
+    checks.append(
+        {
+            "component": "Provider key",
+            "status": "READY" if has_selected_key else "MISSING",
+            "detail": (
+                f"{selected_provider.upper()}_API_KEY configured (value redacted)"
+                if has_selected_key
+                else f"{selected_provider.upper()}_API_KEY not set (offline paths still READY)"
+            ),
+        }
+    )
+    checks.append(
+        {
+            "component": "Provider ready",
+            "status": "READY" if provider_ready else "MISSING",
+            "detail": (
+                f"{selected_provider}/{selected_model} ready for live inference"
+                if provider_ready
+                else f"{selected_provider}/{selected_model} not ready "
+                f"(key={has_selected_key}, model_ok={model_permitted}, adapter_ok={adapter_ok})"
+            ),
+        }
+    )
+    checks.append(
+        {
+            "component": "Groq key",
+            "status": "READY" if has_groq_key else "MISSING",
+            "detail": (
+                "Configured (value redacted)"
+                if has_groq_key
+                else "Not set (fallback or offline paths available)"
+            ),
+        }
+    )
     checks.append(
         {
             "component": "OpenRouter key",
-            "status": "READY" if has_key else "MISSING",
+            "status": "READY" if has_or_key else "MISSING",
             "detail": (
                 "Configured (value redacted)"
-                if has_key
+                if has_or_key
                 else "Not set (offline calculator, inventory, retrieval & tests still READY)"
             ),
         }
@@ -163,7 +239,7 @@ def _collect_doctor_checks(
         {
             "component": "Offline calculator & inventory",
             "status": "READY",
-            "detail": "Available without OpenRouter credentials",
+            "detail": "Available without external LLM credentials",
         }
     )
     return checks
@@ -523,6 +599,34 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         eval_argv = ["--json"] if getattr(args, "json", False) else []
         return int(offline_eval_main(eval_argv))
 
+    if args.suite == "e2e":
+        from eval.end_to_end_eval import main as e2e_main
+
+        argv = ["--backend", args.backend]
+        if args.provider:
+            argv += ["--provider", args.provider]
+        if args.model:
+            argv += ["--model", args.model]
+        if args.local_files_only:
+            argv.append("--local-files-only")
+        if args.json:
+            argv.append("--json")
+        return int(e2e_main(argv))
+
+    if args.suite == "model-selection":
+        from eval.model_selection_eval import main as ms_main
+
+        argv = ["--backend", args.backend]
+        if args.provider:
+            argv += ["--provider", args.provider]
+        if args.model:
+            argv += ["--model", args.model]
+        if args.local_files_only:
+            argv.append("--local-files-only")
+        if args.json:
+            argv.append("--json")
+        return int(ms_main(argv))
+
     if args.compare_all or args.mode != "vector" or args.chunk_size is not None or args.json:
         from eval.retrieval_comparison import main as comparison_main
 
@@ -555,7 +659,7 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
     return int(proc.returncode)
 
 
-def _cmd_serve(args: argparse.Namespace) -> int:
+def _cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
     from app import serve_agentos
 
     serve_agentos(
@@ -563,8 +667,37 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         port=args.port,
         local_files_only=args.local_files_only,
         embedding_backend=args.backend,
+        settings=settings,
     )
     return 0
+
+
+def _apply_provider_overrides(
+    settings: Settings,
+    provider: str | None,
+    model_id: str | None,
+) -> Settings:
+    if not provider and not model_id:
+        return settings
+    chosen_provider = (provider or settings.llm_provider).strip().lower()
+    if chosen_provider not in ALLOWED_LLM_PROVIDERS:
+        raise ValueError(
+            f"Unsupported provider {chosen_provider!r}. "
+            f"Allowed: {', '.join(ALLOWED_LLM_PROVIDERS)}."
+        )
+    updates: dict[str, Any] = {"llm_provider": chosen_provider}
+    if model_id is not None:
+        cleaned_model = model_id.strip()
+        if not is_allowed_provider_model(chosen_provider, cleaned_model):
+            raise ValueError(
+                f"Model {cleaned_model!r} violates the free-only policy for "
+                f"provider {chosen_provider!r}."
+            )
+        if chosen_provider == "groq":
+            updates["groq_model"] = cleaned_model
+        else:
+            updates["openrouter_model"] = cleaned_model
+    return settings.model_copy(update=updates)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -582,8 +715,22 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--agno-db-path", default=None, help="Override Agno SQLite database path.")
         p.add_argument("--runs-log-path", default=None, help="Override JSONL run log path.")
 
+    def _add_provider_opts(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--provider",
+            choices=ALLOWED_LLM_PROVIDERS,
+            default=None,
+            help="Select free LLM provider (groq or openrouter).",
+        )
+        p.add_argument(
+            "--model",
+            default=None,
+            help="Select approved free model ID for the chosen provider.",
+        )
+
     p_doc = sub.add_parser("doctor", help="Check local environment and readiness.")
     p_doc.add_argument("--json", action="store_true", help="Emit JSON output.")
+    _add_provider_opts(p_doc)
     _add_db_opts(p_doc)
 
     p_docs = sub.add_parser("documents", help="List indexed documents and readiness metadata.")
@@ -607,6 +754,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("--backend", choices=("bge", "fixture"), default="bge")
     p_ask.add_argument("--local-files-only", action="store_true")
     p_ask.add_argument("--session-id", default=None)
+    _add_provider_opts(p_ask)
     _add_db_opts(p_ask)
 
     p_chat = sub.add_parser("chat", help="Start an interactive stateless chat session.")
@@ -615,10 +763,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--backend", choices=("bge", "fixture"), default="bge")
     p_chat.add_argument("--local-files-only", action="store_true")
     p_chat.add_argument("--session-id", default=None)
+    _add_provider_opts(p_chat)
     _add_db_opts(p_chat)
 
-    p_eval = sub.add_parser("evaluate", help="Run retrieval or offline workflow evaluation.")
-    p_eval.add_argument("suite", choices=("retrieval", "offline"))
+    p_eval = sub.add_parser("evaluate", help="Run retrieval, offline, or provider-locked evals.")
+    p_eval.add_argument("suite", choices=("retrieval", "offline", "e2e", "model-selection"))
     p_eval.add_argument("--backend", choices=("bge", "fixture"), default="bge")
     p_eval.add_argument("--local-files-only", action="store_true")
     p_eval.add_argument("--final-top-k", type=int, default=4)
@@ -627,12 +776,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--chunk-size", type=int, default=None)
     p_eval.add_argument("--compare-all", action="store_true", help="Run 3 sizes x 3 modes.")
     p_eval.add_argument("--output-dir", default=None, help="Write comparison JSON and CSV.")
+    _add_provider_opts(p_eval)
 
     p_srv = sub.add_parser("serve", help="Start the local Agno AgentOS HTTP server.")
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=7777)
     p_srv.add_argument("--backend", choices=("bge", "fixture"), default="bge")
     p_srv.add_argument("--local-files-only", action="store_true")
+    _add_provider_opts(p_srv)
 
     return parser
 
@@ -648,6 +799,11 @@ def main(
     cfg = settings or get_settings()
 
     try:
+        cfg = _apply_provider_overrides(
+            cfg,
+            getattr(args, "provider", None),
+            getattr(args, "model", None),
+        )
         if args.command == "doctor":
             return _cmd_doctor(args, cfg)
         if args.command == "documents":
@@ -661,7 +817,7 @@ def main(
         if args.command == "evaluate":
             return _cmd_evaluate(args)
         if args.command == "serve":
-            return _cmd_serve(args)
+            return _cmd_serve(args, cfg)
         return 2
     except DatabaseBusyError as exc:
         _make_console(stderr=True).print(Text(f"Database busy: {exc}"))

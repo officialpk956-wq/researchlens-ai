@@ -1,12 +1,13 @@
-"""OpenRouter provider integration, error classification, bounded retries, and LLM call counting.
+"""Free-only Groq + OpenRouter provider integration, error taxonomy, retries, and accounting.
 
-Uses native Agno ``OpenRouter`` (``agno.models.openrouter.OpenRouter``) and enforces:
-- Free-only OpenRouter policy (``openrouter/free`` or verified ``:free`` models).
+Uses native Agno ``Groq`` (``agno.models.groq.Groq``) and ``OpenRouter``
+(``agno.models.openrouter.OpenRouter``) and enforces:
+- Free-only policies for both providers (Groq allowlist; OpenRouter ``:free``/``openrouter/free``).
 - Never logs, returns, or embeds API keys in traces, prompts, or error messages.
-- Explicit provider error taxonomy without retrying 401/402/403 authentication/billing failures.
+- Explicit provider error taxonomy without retrying 401/402/403 or daily-quota failures.
 - Bounded retries with backoff for transient 429/5xx/timeout failures within a request deadline.
-- Accurate counting of actual ``Model.invoke()`` calls (tool turns, interpretation turns,
-  structured-output repairs, and provider retries).
+- Accurate counting of actual ``Model.invoke()`` calls per provider and in total.
+- Availability-only fallback policy with loop prevention and independent per-provider budgets.
 """
 
 from __future__ import annotations
@@ -21,12 +22,21 @@ from typing import Any, Literal, TypeVar
 
 from agno.agent import Agent
 from agno.models.base import Model
+from agno.models.groq import Groq
 from agno.models.openrouter import OpenRouter
 from agno.models.response import ModelResponse
 from agno.run.base import RunStatus
 from pydantic import BaseModel, ValidationError
 
-from src.config import Settings, get_settings
+from src.config import (
+    ALLOWED_LLM_PROVIDERS,
+    GROQ_FREE_MODEL_ALLOWLIST,
+    LLMProvider,
+    Settings,
+    get_settings,
+    is_allowed_free_model,
+    is_allowed_groq_free_model,
+)
 
 TModel = TypeVar("TModel", bound=BaseModel)
 
@@ -65,11 +75,23 @@ _TRANSIENT_CATEGORIES: set[str] = {
     "timeout",
 }
 
-_SECRET_PATTERN = re.compile(r"sk-or-[A-Za-z0-9_-]{8,}")
+FALLBACK_ELIGIBLE_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "missing_api_key",
+        "daily_quota_exhausted",
+        "rate_limited",
+        "connection_error",
+        "provider_server_error",
+        "model_unavailable",
+        "timeout",
+    }
+)
+
+_SECRET_PATTERN = re.compile(r"(?:sk-or-[A-Za-z0-9_-]{8,}|gsk_[A-Za-z0-9_-]{8,})")
 
 
 def redact_secrets(text: str) -> str:
-    """Scrub any accidental OpenRouter key substrings before logging or returning errors."""
+    """Scrub any accidental Groq or OpenRouter API key substrings before logging or returning."""
     return _SECRET_PATTERN.sub("[REDACTED]", text)
 
 
@@ -95,9 +117,9 @@ class ProviderExecutionError(RuntimeError):
 def _is_daily_quota_exhausted(exc: Exception, low_msg: str) -> bool:
     """Detect confirmed account-level daily quota exhaustion without flagging transient 429s.
 
-    Prefers structured provider error metadata (``error.metadata.limit_source``), with a
-    narrowly scoped fallback for OpenRouter's documented ``free-models-per-day`` message when
-    an upstream wrapper flattens the error body into a string.
+    Prefers structured provider error metadata (``error.metadata.limit_source`` for OpenRouter),
+    with narrowly scoped fallbacks for OpenRouter's ``free-models-per-day`` and Groq's
+    documented daily quota messages (``tokens per day`` / ``requests per day`` / ``TPD`` / ``RPD``).
     """
     body = getattr(exc, "body", None)
     if body is None:
@@ -122,16 +144,54 @@ def _is_daily_quota_exhausted(exc: Exception, low_msg: str) -> bool:
                     if rem == "0" and lim and "per-day" in str(err_obj.get("message", "")).lower():
                         return True
             err_msg = str(err_obj.get("message") or "").lower()
-            if "free-models-per-day" in err_msg:
+            if any(
+                marker in err_msg
+                for marker in (
+                    "free-models-per-day",
+                    "tokens per day",
+                    "requests per day",
+                    "(tpd)",
+                    "(rpd)",
+                    "daily quota",
+                    "daily limit",
+                )
+            ):
                 return True
 
-    return "openrouter_free_tier_daily" in low_msg or "free-models-per-day" in low_msg
+    return any(
+        marker in low_msg
+        for marker in (
+            "openrouter_free_tier_daily",
+            "free-models-per-day",
+            "tokens per day",
+            "requests per day",
+            "(tpd)",
+            "(rpd)",
+            "daily quota",
+            "daily limit",
+        )
+    )
 
 
-def classify_provider_exception(exc: Exception) -> ProviderExecutionError:
-    """Map raw Agno/HTTP/OpenRouter exceptions into explicit ProviderErrorCategory values."""
+def classify_provider_exception(
+    exc: Exception,
+    *,
+    provider: str | None = None,
+) -> ProviderExecutionError:
+    """Map raw Agno/HTTP/Groq/OpenRouter exceptions into explicit ProviderErrorCategory values."""
     if isinstance(exc, ProviderExecutionError):
         return exc
+
+    provider_label = (
+        "Groq" if provider == "groq" else "OpenRouter" if provider == "openrouter" else "Provider"
+    )
+    key_env = (
+        "GROQ_API_KEY"
+        if provider == "groq"
+        else "OPENROUTER_API_KEY"
+        if provider == "openrouter"
+        else "provider API key"
+    )
 
     status_code = getattr(exc, "status_code", None)
     if status_code is None:
@@ -155,7 +215,7 @@ def classify_provider_exception(exc: Exception) -> ProviderExecutionError:
     if "budget exhausted" in low or "budget_exhausted" in low:
         return ProviderExecutionError("budget_exhausted", msg)
     if isinstance(exc, TimeoutError) or "timeout" in low or "timed out" in low:
-        return ProviderExecutionError("timeout", f"Provider request timed out: {msg}")
+        return ProviderExecutionError("timeout", f"{provider_label} request timed out: {msg}")
     if any(
         tok in low
         for tok in (
@@ -171,43 +231,45 @@ def classify_provider_exception(exc: Exception) -> ProviderExecutionError:
             "getaddrinfo failed",
         )
     ):
-        return ProviderExecutionError("connection_error", f"Provider connectivity error: {msg}")
+        return ProviderExecutionError(
+            "connection_error", f"{provider_label} connectivity error: {msg}"
+        )
     if status_code == 401 or "401" in low or "unauthorized" in low or "invalid api key" in low:
         return ProviderExecutionError(
             "authentication_error",
-            "OpenRouter authentication failed (HTTP 401). Verify OPENROUTER_API_KEY.",
+            f"{provider_label} authentication failed (HTTP 401). Verify {key_env}.",
             status_code=401,
         )
     if status_code == 402 or "402" in low or "insufficient credits" in low:
         return ProviderExecutionError(
             "insufficient_credits",
-            "OpenRouter rejected the request due to insufficient credits (HTTP 402).",
+            f"{provider_label} rejected the request due to insufficient credits (HTTP 402).",
             status_code=402,
         )
     if status_code == 403 or "403" in low or "forbidden" in low:
         return ProviderExecutionError(
             "access_restricted",
-            "OpenRouter denied access to the requested resource (HTTP 403).",
+            f"{provider_label} denied access to the requested resource (HTTP 403).",
             status_code=403,
         )
+    if _is_daily_quota_exhausted(exc, low):
+        return ProviderExecutionError(
+            "daily_quota_exhausted",
+            f"{provider_label} free-tier daily quota exhausted (HTTP 429, non-retryable).",
+            status_code=429,
+            retry_after_seconds=retry_after,
+        )
     if status_code == 429 or "429" in low or "rate limit" in low:
-        if _is_daily_quota_exhausted(exc, low):
-            return ProviderExecutionError(
-                "daily_quota_exhausted",
-                "OpenRouter free-tier daily quota exhausted (HTTP 429, non-retryable).",
-                status_code=429,
-                retry_after_seconds=retry_after,
-            )
         return ProviderExecutionError(
             "rate_limited",
-            f"OpenRouter rate limit exceeded (HTTP 429): {msg}",
+            f"{provider_label} rate limit exceeded (HTTP 429): {msg}",
             status_code=429,
             retry_after_seconds=retry_after,
         )
     if status_code is not None and 500 <= int(status_code) < 600:
         return ProviderExecutionError(
             "provider_server_error",
-            f"OpenRouter server error (HTTP {status_code}): {msg}",
+            f"{provider_label} server error (HTTP {status_code}): {msg}",
             status_code=int(status_code),
         )
     if "tool" in low and (
@@ -217,10 +279,19 @@ def classify_provider_exception(exc: Exception) -> ProviderExecutionError:
             "unsupported_tool_calling",
             f"Selected free model does not support native tool calling: {msg}",
         )
-    if "model" in low and ("unavailable" in low or "not found" in low or "404" in low):
+    if status_code == 404 or (
+        "model" in low
+        and (
+            "unavailable" in low
+            or "not found" in low
+            or "404" in low
+            or "decommissioned" in low
+            or "does not exist" in low
+        )
+    ):
         return ProviderExecutionError(
             "model_unavailable",
-            f"Requested free OpenRouter model is unavailable: {msg}",
+            f"Requested free {provider_label} model is unavailable: {msg}",
             status_code=404,
         )
     if any(
@@ -238,9 +309,9 @@ def classify_provider_exception(exc: Exception) -> ProviderExecutionError:
     ):
         return ProviderExecutionError(
             "provider_server_error",
-            f"OpenRouter upstream server error: {msg}",
+            f"{provider_label} upstream server error: {msg}",
         )
-    return ProviderExecutionError("unknown_provider_error", f"Provider error: {msg}")
+    return ProviderExecutionError("unknown_provider_error", f"{provider_label} error: {msg}")
 
 
 @dataclass
@@ -250,11 +321,15 @@ class ModelCallTracker:
     llm_call_count: int = 0
     provider_retry_count: int = 0
     repair_count: int = 0
+    provider: str = ""
     requested_model: str = ""
     reported_model: str = ""
     native_tool_calling_used: bool = False
     deterministic_fallback_used: bool = False
+    provider_fallback_used: bool = False
     provider_error_category: ProviderErrorCategory | None = None
+    provider_http_calls: dict[str, int] = field(default_factory=dict)
+    fallback_events: list[dict[str, Any]] = field(default_factory=list)
     invocations: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -297,15 +372,33 @@ class InferenceBudget:
             return self._used
 
 
+def _infer_provider_name(model: Model, explicit_provider: str | None = None) -> str:
+    if explicit_provider:
+        return explicit_provider.strip().lower()
+    raw = str(getattr(model, "provider", "") or "").strip().lower()
+    if raw in ALLOWED_LLM_PROVIDERS:
+        return raw
+    if isinstance(model, Groq):
+        return "groq"
+    if isinstance(model, OpenRouter):
+        return "openrouter"
+    return raw
+
+
 def instrument_model_for_tracking(
     model: Model,
     tracker: ModelCallTracker,
     *,
     budget: InferenceBudget | None = None,
+    provider: str | None = None,
 ) -> Model:
     """Attach a per-request invoke wrapper onto ``model`` to count every actual LLM call."""
-    if not tracker.requested_model:
-        tracker.requested_model = getattr(model, "id", "") or ""
+    provider_name = _infer_provider_name(model, provider)
+    if provider_name:
+        tracker.provider = provider_name
+    model_id_val = str(getattr(model, "id", "") or "")
+    if model_id_val:
+        tracker.requested_model = model_id_val
 
     original_invoke = model.invoke
 
@@ -313,6 +406,10 @@ def instrument_model_for_tracking(
         if budget is not None:
             budget.consume(1)
         tracker.llm_call_count += 1
+        if provider_name:
+            tracker.provider_http_calls[provider_name] = (
+                tracker.provider_http_calls.get(provider_name, 0) + 1
+            )
         t0 = time.perf_counter()
         response = original_invoke(*args, **kwargs)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -323,12 +420,13 @@ def instrument_model_for_tracking(
             reported = str(provider_data["model"])
             if reported != "openrouter/free":
                 tracker.reported_model = reported
-        elif not tracker.reported_model:
+        else:
             model_id = str(getattr(model, "id", "") or "")
             if model_id and model_id != "openrouter/free":
                 tracker.reported_model = model_id
         tracker.invocations.append(
             {
+                "provider": provider_name,
                 "model_id": getattr(model, "id", ""),
                 "latency_ms": round(elapsed_ms, 2),
                 "has_tool_calls": bool(getattr(response, "tool_calls", None)),
@@ -340,9 +438,46 @@ def instrument_model_for_tracking(
     return model
 
 
+def create_groq_model(
+    settings: Settings | None = None,
+    *,
+    model_id: str | None = None,
+    http_client: Any | None = None,
+) -> Groq:
+    """Create a validated free-only Agno Groq model instance for live inference.
+
+    Enforces ``GROQ_FREE_MODEL_ALLOWLIST`` before any HTTP call, disables both Agno-level
+    retries (``retries=0``) and Groq SDK retries (``max_retries=0``), and passes no
+    OpenRouter-specific parameters.
+    """
+    cfg = settings or get_settings()
+    chosen_model = (model_id or cfg.groq_model).strip()
+    if not is_allowed_groq_free_model(chosen_model):
+        raise ValueError(
+            f"Groq model {chosen_model!r} violates the free-only allowlist. "
+            f"Allowed Groq models: {', '.join(GROQ_FREE_MODEL_ALLOWLIST)}."
+        )
+    try:
+        api_key = cfg.require_groq_api_key()
+    except (ValueError, RuntimeError) as exc:
+        raise ProviderExecutionError("missing_api_key", str(exc)) from exc
+
+    kwargs: dict[str, Any] = {
+        "id": chosen_model,
+        "api_key": api_key,
+        "timeout": int(cfg.request_timeout),
+        "retries": 0,
+        "max_retries": 0,
+    }
+    if http_client is not None:
+        kwargs["http_client"] = http_client
+    return Groq(**kwargs)
+
+
 def create_openrouter_model(
     settings: Settings | None = None,
     *,
+    model_id: str | None = None,
     http_client: Any | None = None,
 ) -> OpenRouter:
     """Create a validated free-only Agno OpenRouter model instance for live inference.
@@ -353,13 +488,19 @@ def create_openrouter_model(
     matches actual HTTP inference requests 1:1.
     """
     cfg = settings or get_settings()
+    chosen_model = (model_id or cfg.openrouter_model).strip()
+    if not is_allowed_free_model(chosen_model):
+        raise ValueError(
+            f"OpenRouter model {chosen_model!r} violates the free-only policy. "
+            "Use 'openrouter/free' or a verified '<provider>/<model>:free' identifier."
+        )
     try:
         api_key = cfg.require_openrouter_api_key()
     except (ValueError, RuntimeError) as exc:
         raise ProviderExecutionError("missing_api_key", str(exc)) from exc
 
     kwargs: dict[str, Any] = {
-        "id": cfg.openrouter_model,
+        "id": chosen_model,
         "api_key": api_key,
         "base_url": cfg.openrouter_base_url,
         "timeout": float(cfg.request_timeout),
@@ -369,6 +510,32 @@ def create_openrouter_model(
     if http_client is not None:
         kwargs["http_client"] = http_client
     return OpenRouter(**kwargs)
+
+
+def create_llm_model(
+    settings: Settings | None = None,
+    *,
+    provider: LLMProvider | None = None,
+    model_id: str | None = None,
+    is_fallback: bool = False,
+    http_client: Any | None = None,
+) -> Model:
+    """Shared free-only Agno model factory for Groq and OpenRouter."""
+    cfg = settings or get_settings()
+    chosen_provider = (provider or cfg.llm_provider).strip().lower()
+    if chosen_provider not in ALLOWED_LLM_PROVIDERS:
+        raise ValueError(
+            f"Unsupported LLM provider {chosen_provider!r}. "
+            f"Allowed providers: {', '.join(ALLOWED_LLM_PROVIDERS)}."
+        )
+    resolved_model = (
+        model_id.strip()
+        if model_id is not None and model_id.strip()
+        else cfg.model_for_provider(chosen_provider, is_fallback=is_fallback)  # type: ignore[arg-type]
+    )
+    if chosen_provider == "groq":
+        return create_groq_model(cfg, model_id=resolved_model, http_client=http_client)
+    return create_openrouter_model(cfg, model_id=resolved_model, http_client=http_client)
 
 
 def strip_json_fences(raw: str) -> str:
@@ -394,6 +561,7 @@ def run_agent_for_schema(
     max_transient_retries: int = 2,
     deadline_monotonic: float | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    provider: str | None = None,
 ) -> tuple[TModel, Any]:
     """Run an Agno Agent, enforce deadline/retries, and validate/repair structured Pydantic output.
 
@@ -417,7 +585,7 @@ def run_agent_for_schema(
                     raise RuntimeError(err_text)
                 return out
             except Exception as exc:  # noqa: BLE001
-                classified = classify_provider_exception(exc)
+                classified = classify_provider_exception(exc, provider=provider)
                 tracker.provider_error_category = classified.category
                 if (
                     classified.category in _NON_RETRYABLE_CATEGORIES

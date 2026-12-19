@@ -323,7 +323,8 @@ def test_model_selection_and_e2e_runners_free_only_blocked_and_budget_contracts(
 
     # 2. Missing API key returns clean blocked report with TBD live fields and 0 HTTP calls
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    no_key_cfg = Settings(openrouter_api_key=None)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    no_key_cfg = Settings(_env_file=None, groq_api_key=None, openrouter_api_key=None)
     blocked_ms = run_model_selection(embedding_backend="fixture", settings=no_key_cfg)
     assert blocked_ms["execution_status"] == "blocked_missing_api_key"
     assert blocked_ms["fast_path_evaluation"]["passed"] == 3

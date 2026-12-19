@@ -22,7 +22,16 @@ from pathlib import Path
 from typing import Any, Literal
 
 from src.agents.provider import InferenceBudget, redact_secrets
-from src.config import ROOT, Settings, get_settings, is_allowed_free_model
+from src.config import (
+    ALLOWED_LLM_PROVIDERS,
+    ROOT,
+    LLMProvider,
+    Settings,
+    get_settings,
+    is_allowed_free_model,
+    is_allowed_groq_free_model,
+    is_allowed_provider_model,
+)
 from src.rag.chunking import DeterministicTestTokenizer, load_hf_tokenizer
 from src.rag.embeddings import (
     BGEEmbeddingService,
@@ -116,6 +125,7 @@ def evaluate_case_checks(case: dict[str, Any], resp: FinalResponse) -> list[str]
 
 def run_end_to_end_evaluation(
     *,
+    provider: LLMProvider | None = None,
     model_id: str | None = None,
     dataset_path: Path = ROOT / "eval" / "end_to_end_queries.json",
     docs_dir: Path = ROOT / "data" / "sample_docs",
@@ -128,12 +138,40 @@ def run_end_to_end_evaluation(
     emit_progress: bool = False,
     case_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Run end-to-end cases against the production native Agno Workflow."""
+    """Run end-to-end cases locked to a single free provider and model (never mixes providers)."""
     base_cfg = settings or get_settings()
-    chosen_model = model_id or base_cfg.openrouter_model
-    if not is_allowed_free_model(chosen_model):
-        raise ValueError(f"Model {chosen_model!r} violates the free-only policy.")
-    cfg = base_cfg.model_copy(update={"openrouter_model": chosen_model})
+    if provider is not None:
+        norm_prov = provider.strip().lower()
+        if norm_prov not in ALLOWED_LLM_PROVIDERS:
+            raise ValueError(
+                f"Unsupported provider {provider!r}. Allowed: {', '.join(ALLOWED_LLM_PROVIDERS)}."
+            )
+        chosen_provider: LLMProvider = norm_prov  # type: ignore[assignment]
+    elif model_id is not None:
+        if is_allowed_free_model(model_id):
+            chosen_provider = "openrouter"
+        elif is_allowed_groq_free_model(model_id):
+            chosen_provider = "groq"
+        else:
+            chosen_provider = base_cfg.llm_provider
+    else:
+        chosen_provider = base_cfg.llm_provider
+
+    chosen_model = (model_id or base_cfg.model_for_provider(chosen_provider)).strip()
+    if not is_allowed_provider_model(chosen_provider, chosen_model):
+        raise ValueError(
+            f"Model {chosen_model!r} violates the free-only policy for provider "
+            f"{chosen_provider!r}."
+        )
+    updates: dict[str, Any] = {
+        "llm_provider": chosen_provider,
+        "llm_fallback_order": [chosen_provider],
+    }
+    if chosen_provider == "groq":
+        updates["groq_model"] = chosen_model
+    else:
+        updates["openrouter_model"] = chosen_model
+    cfg = base_cfg.model_copy(update=updates)
 
     raw = json.loads(dataset_path.read_text(encoding="utf-8"))
     dataset_sha256 = hashlib.sha256(dataset_path.read_bytes()).hexdigest()
@@ -149,13 +187,15 @@ def run_end_to_end_evaluation(
 
     if model_factory is None:
         try:
-            cfg.require_openrouter_api_key()
+            cfg.require_provider_api_key(chosen_provider)
         except (ValueError, RuntimeError) as exc:
             return {
                 "execution_status": "blocked_missing_api_key",
                 "blocker": redact_secrets(str(exc)),
                 "evaluated_commit": _git_commit(),
                 "environment": _env_info(),
+                "provider": chosen_provider,
+                "model": chosen_model,
                 "requested_model": chosen_model,
                 "dataset_version": raw["dataset_version"],
                 "dataset_sha256": dataset_sha256,
@@ -219,6 +259,7 @@ def run_end_to_end_evaluation(
                 "settings": cfg,
                 "max_transient_retries": 1,
                 "inference_budget": budget,
+                "provider_budgets": {chosen_provider: budget},
             }
             if sleep_fn is not None:
                 wf_kwargs["sleep_fn"] = sleep_fn
@@ -307,6 +348,7 @@ def run_end_to_end_evaluation(
                         "retrieval_count": m.retrieval_count,
                         "retrieval_path": m.retrieval_path,
                         "latency_ms": m.latency_ms,
+                        "provider": chosen_provider,
                         "requested_model": m.requested_model or chosen_model,
                         "returned_model": m.model_id or None,
                         "provider_error_category": m.provider_error_category,
@@ -324,6 +366,8 @@ def run_end_to_end_evaluation(
         "execution_status": "completed",
         "evaluated_commit": _git_commit(),
         "environment": _env_info(),
+        "provider": chosen_provider,
+        "model": chosen_model,
         "requested_model": chosen_model,
         "dataset_version": raw["dataset_version"],
         "dataset_sha256": dataset_sha256,
@@ -345,7 +389,13 @@ def run_end_to_end_evaluation(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="ResearchLens Phase 7B live E2E evaluation.")
-    parser.add_argument("--model", default=None, help="Explicit :free model or openrouter/free.")
+    parser.add_argument(
+        "--provider",
+        choices=ALLOWED_LLM_PROVIDERS,
+        default=None,
+        help="Lock evaluation to one free provider (groq or openrouter).",
+    )
+    parser.add_argument("--model", default=None, help="Approved free model ID for the provider.")
     parser.add_argument("--backend", choices=("bge", "fixture"), default="bge")
     parser.add_argument("--local-files-only", action="store_true", default=None)
     parser.add_argument("--max-requests", type=int, default=45)
@@ -368,6 +418,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         report = run_end_to_end_evaluation(
+            provider=args.provider,
             model_id=args.model,
             embedding_backend=args.backend,
             local_files_only=args.local_files_only,

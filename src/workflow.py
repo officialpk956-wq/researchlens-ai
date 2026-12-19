@@ -39,10 +39,11 @@ from src.agents.general_agent import (
     create_general_agent,
 )
 from src.agents.provider import (
+    FALLBACK_ELIGIBLE_CATEGORIES,
     InferenceBudget,
     ModelCallTracker,
     ProviderExecutionError,
-    create_openrouter_model,
+    create_llm_model,
     instrument_model_for_tracking,
     run_agent_for_schema,
 )
@@ -52,7 +53,7 @@ from src.agents.retriever_agent import (
     create_research_agent,
 )
 from src.calculations import validate_and_execute_grounded_calculation
-from src.config import Settings, get_settings
+from src.config import LLMProvider, Settings, get_settings
 from src.evidence import (
     _parse_decimal,
     assemble_final_response,
@@ -80,6 +81,7 @@ from src.schemas import (
     GeneralAnswerOutput,
     GroundedCalculationResult,
     HybridCalculationDecision,
+    ProviderFallbackEvent,
     QueryRoute,
     ResearchDiagnostics,
     ResearchHandoff,
@@ -98,6 +100,7 @@ from src.tools.doc_lookup import lookup_documents
 from src.tools.search_documents import SearchDocumentsInput, search_documents
 
 ModelFactory = Callable[[], Model]
+ProviderModelFactory = Callable[[LLMProvider, str, bool], Model]
 
 # Pure arithmetic fast-path pattern: optional simple prefix + strictly arithmetic characters.
 _ARITHMETIC_FAST_RE = re.compile(
@@ -377,6 +380,8 @@ class RequestContext:
     final_answer_body: str = ""
     clarification_message: str | None = None
     provider_error: ProviderExecutionError | None = None
+    active_provider: LLMProvider | None = None
+    failed_providers: list[str] = field(default_factory=list)
 
     def record_agent(self, name: str) -> None:
         if name not in self.agents_used:
@@ -445,6 +450,7 @@ def build_workflow(
     embedding_service: EmbeddingService,
     *,
     model_factory: ModelFactory | None = None,
+    provider_model_factory: ProviderModelFactory | None = None,
     settings: Settings | None = None,
     db: Any | None = None,
     max_transient_retries: int = 2,
@@ -452,9 +458,11 @@ def build_workflow(
     default_allowed_document_ids: list[str] | None = None,
     runs_log_path: Path | None = None,
     inference_budget: InferenceBudget | None = None,
+    provider_budgets: dict[str, InferenceBudget] | None = None,
 ) -> Workflow:
     """Build the authoritative native Agno Workflow for ResearchLens AI."""
     cfg = settings or store.settings or get_settings()
+    provider_order = cfg.effective_fallback_order()
 
     def _ctx(step_input: StepInput) -> RequestContext:
         return _get_ctx(
@@ -463,9 +471,114 @@ def build_workflow(
             timeout_seconds=float(cfg.request_timeout),
         )
 
-    def _new_tracked_model(ctx: RequestContext) -> Model:
-        model = model_factory() if model_factory is not None else create_openrouter_model(cfg)
-        return instrument_model_for_tracking(model, ctx.tracker, budget=inference_budget)
+    def _run_step_with_provider(
+        ctx: RequestContext,
+        build_agent: Callable[[Model], Any],
+        prompt: str,
+        schema: type[Any],
+    ) -> tuple[Any, Any]:
+        """Execute an Agno agent with availability-only provider fallback and loop prevention."""
+        if model_factory is not None and provider_model_factory is None:
+            tracked = instrument_model_for_tracking(
+                model_factory(),
+                ctx.tracker,
+                budget=inference_budget,
+            )
+            agent = build_agent(tracked)
+            return run_agent_for_schema(
+                agent,
+                prompt,
+                schema,
+                ctx.tracker,
+                max_repair_attempts=cfg.max_output_repair_attempts,
+                max_transient_retries=max_transient_retries,
+                deadline_monotonic=ctx.deadline_monotonic,
+                sleep_fn=sleep_fn,
+                provider=ctx.tracker.provider or None,
+            )
+
+        if ctx.active_provider is None:
+            ctx.active_provider = provider_order[0]
+
+        candidates = [
+            p for p in [ctx.active_provider, *provider_order] if p not in ctx.failed_providers
+        ]
+        dedup_candidates: list[LLMProvider] = []
+        for p in candidates:
+            if p not in dedup_candidates:
+                dedup_candidates.append(p)
+
+        for idx, prov in enumerate(dedup_candidates):
+            is_fb = prov != provider_order[0]
+            target_model_id = cfg.model_for_provider(prov, is_fallback=is_fb)
+            prov_budget = (provider_budgets or {}).get(prov, inference_budget)
+            t0 = time.perf_counter()
+            try:
+                if provider_model_factory is not None:
+                    raw_model = provider_model_factory(prov, target_model_id, is_fb)
+                else:
+                    raw_model = create_llm_model(
+                        cfg,
+                        provider=prov,
+                        model_id=target_model_id,
+                        is_fallback=is_fb,
+                    )
+                tracked = instrument_model_for_tracking(
+                    raw_model,
+                    ctx.tracker,
+                    budget=prov_budget,
+                    provider=prov,
+                )
+                agent = build_agent(tracked)
+                result, run_out = run_agent_for_schema(
+                    agent,
+                    prompt,
+                    schema,
+                    ctx.tracker,
+                    max_repair_attempts=cfg.max_output_repair_attempts,
+                    max_transient_retries=max_transient_retries,
+                    deadline_monotonic=ctx.deadline_monotonic,
+                    sleep_fn=sleep_fn,
+                    provider=prov,
+                )
+                ctx.active_provider = prov
+                ctx.tracker.provider = prov
+                if ctx.tracker.fallback_events:
+                    last_ev = ctx.tracker.fallback_events[-1]
+                    last_ev["final_provider"] = prov
+                    last_ev["final_model"] = ctx.tracker.reported_model or target_model_id
+                return result, run_out
+            except ProviderExecutionError as exc:
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                ctx.tracker.provider_error_category = exc.category
+                if exc.category in FALLBACK_ELIGIBLE_CATEGORIES and idx + 1 < len(dedup_candidates):
+                    if prov not in ctx.failed_providers:
+                        ctx.failed_providers.append(prov)
+                    next_prov = dedup_candidates[idx + 1]
+                    next_model_id = cfg.model_for_provider(next_prov, is_fallback=True)
+                    ctx.tracker.fallback_events.append(
+                        {
+                            "source_provider": prov,
+                            "source_model": target_model_id,
+                            "target_provider": next_prov,
+                            "target_model": next_model_id,
+                            "error_category": exc.category,
+                            "http_calls_before_fallback": ctx.tracker.llm_call_count,
+                            "latency_ms": elapsed_ms,
+                            "final_provider": next_prov,
+                            "final_model": next_model_id,
+                        }
+                    )
+                    ctx.tracker.provider_fallback_used = True
+                    ctx.tracker.provider_error_category = None
+                    ctx.active_provider = next_prov
+                    continue
+                raise
+
+        raise ProviderExecutionError(
+            "unknown_provider_error",
+            "All configured LLM providers failed without a remaining fallback.",
+        )
 
     # ------------------------------------------------------------------
     # STEP 1: Fast-path Calculator Step (0 LLM calls, 0 retrieval calls)
@@ -767,26 +880,20 @@ def build_workflow(
             )
 
         try:
-            model = _new_tracked_model(ctx)
-            research_agent = create_research_agent(
-                model,
-                search_documents_tool,
-                tool_call_limit=cfg.max_retrieval_attempts,
-            )
             prompt = build_research_prompt(
                 ctx.query,
                 is_hybrid=is_hybrid,
                 effective_scope=ctx.effective_scope,
             )
-            candidate_out, _ = run_agent_for_schema(
-                research_agent,
+            candidate_out, _ = _run_step_with_provider(
+                ctx,
+                lambda m: create_research_agent(
+                    m,
+                    search_documents_tool,
+                    tool_call_limit=cfg.max_retrieval_attempts,
+                ),
                 prompt,
                 CandidateResearchOutput,
-                ctx.tracker,
-                max_repair_attempts=cfg.max_output_repair_attempts,
-                max_transient_retries=max_transient_retries,
-                deadline_monotonic=ctx.deadline_monotonic,
-                sleep_fn=sleep_fn,
             )
         except ProviderExecutionError as exc:
             if exc.category == "unsupported_tool_calling":
@@ -815,22 +922,16 @@ def build_workflow(
             _execute_bounded_search(ctx.query)
             if ctx.latest_retrieval is not None and ctx.latest_retrieval.selected_chunks:
                 try:
-                    fb_model = _new_tracked_model(ctx)
-                    fb_agent = create_research_agent(fb_model, None, tool_call_limit=1)
                     fb_prompt = build_research_fallback_prompt(
                         ctx.query,
                         ctx.latest_retrieval,
                         is_hybrid=is_hybrid,
                     )
-                    candidate_out, _ = run_agent_for_schema(
-                        fb_agent,
+                    candidate_out, _ = _run_step_with_provider(
+                        ctx,
+                        lambda m: create_research_agent(m, None, tool_call_limit=1),
                         fb_prompt,
                         CandidateResearchOutput,
-                        ctx.tracker,
-                        max_repair_attempts=cfg.max_output_repair_attempts,
-                        max_transient_retries=max_transient_retries,
-                        deadline_monotonic=ctx.deadline_monotonic,
-                        sleep_fn=sleep_fn,
                     )
                 except ProviderExecutionError as exc:
                     ctx.provider_error = exc
@@ -1100,20 +1201,14 @@ def build_workflow(
 
             ctx.record_agent("GeneralAgent")
             try:
-                model = _new_tracked_model(ctx)
                 # Hybrid GeneralAgent has NO raw calculator tool so it cannot bypass Phase 4
                 # grounded provenance; it selects an approved CalculationPlan only.
-                general_agent = create_general_agent(model, tools=[])
                 plan_prompt = build_hybrid_plan_prompt(ctx.query, valid_facts)
-                decision, _ = run_agent_for_schema(
-                    general_agent,
+                decision, _ = _run_step_with_provider(
+                    ctx,
+                    lambda m: create_general_agent(m, tools=[]),
                     plan_prompt,
                     HybridCalculationDecision,
-                    ctx.tracker,
-                    max_repair_attempts=cfg.max_output_repair_attempts,
-                    max_transient_retries=max_transient_retries,
-                    deadline_monotonic=ctx.deadline_monotonic,
-                    sleep_fn=sleep_fn,
                 )
             except ProviderExecutionError as exc:
                 ctx.provider_error = exc
@@ -1219,22 +1314,16 @@ def build_workflow(
             return payload
 
         try:
-            model = _new_tracked_model(ctx)
-            general_agent = create_general_agent(
-                model,
-                tools=[tracked_calculator] if allow_calc else [],
-                tool_call_limit=2,
-            )
             prompt = build_general_prompt(ctx.query, allow_calculator=allow_calc)
-            gen_out, _ = run_agent_for_schema(
-                general_agent,
+            gen_out, _ = _run_step_with_provider(
+                ctx,
+                lambda m: create_general_agent(
+                    m,
+                    tools=[tracked_calculator] if allow_calc else [],
+                    tool_call_limit=2,
+                ),
                 prompt,
                 GeneralAnswerOutput,
-                ctx.tracker,
-                max_repair_attempts=cfg.max_output_repair_attempts,
-                max_transient_retries=max_transient_retries,
-                deadline_monotonic=ctx.deadline_monotonic,
-                sleep_fn=sleep_fn,
             )
         except ProviderExecutionError as exc:
             ctx.provider_error = exc
@@ -1299,11 +1388,17 @@ def build_workflow(
                 repair_count=ctx.tracker.repair_count,
                 provider_retry_count=ctx.tracker.provider_retry_count,
                 latency_ms=round(elapsed_ms, 2),
+                provider=ctx.tracker.provider,
                 requested_model=ctx.tracker.requested_model,
                 model_id=ctx.tracker.reported_model,
                 retrieval_path=retrieval_path,
                 native_tool_calling_used=ctx.tracker.native_tool_calling_used,
                 deterministic_fallback_used=ctx.tracker.deterministic_fallback_used,
+                provider_fallback_used=ctx.tracker.provider_fallback_used,
+                fallback_events=[
+                    ProviderFallbackEvent.model_validate(ev) for ev in ctx.tracker.fallback_events
+                ],
+                provider_http_calls=dict(ctx.tracker.provider_http_calls),
                 provider_error_category=ctx.tracker.provider_error_category,
                 tool_records=list(ctx.tool_records),
                 research_diagnostics=ctx.research_diagnostics,
@@ -1387,20 +1482,14 @@ def build_workflow(
         # 2. Natural-language intent classification via Agno CoordinatorAgent
         visible_docs = _filter_docs_by_allowed(store.list_documents(), ctx.allowed_document_ids)
         try:
-            model = _new_tracked_model(ctx)
-            coordinator_agent = create_coordinator_agent(model)
             coord_prompt = build_coordinator_prompt(
                 ctx.query, visible_docs, ctx.allowed_document_ids
             )
-            decision, _ = run_agent_for_schema(
-                coordinator_agent,
+            decision, _ = _run_step_with_provider(
+                ctx,
+                create_coordinator_agent,
                 coord_prompt,
                 RoutingDecision,
-                ctx.tracker,
-                max_repair_attempts=cfg.max_output_repair_attempts,
-                max_transient_retries=max_transient_retries,
-                deadline_monotonic=ctx.deadline_monotonic,
-                sleep_fn=sleep_fn,
             )
         except ProviderExecutionError as exc:
             ctx.provider_error = exc

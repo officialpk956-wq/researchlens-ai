@@ -441,6 +441,22 @@ class ResearchDiagnostics(BaseModel):
     abstention_branch: str | None = None
 
 
+class ProviderFallbackEvent(BaseModel):
+    """Structured record of an automatic provider fallback triggered by an availability failure."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_provider: str = Field(min_length=1)
+    source_model: str = Field(min_length=1)
+    target_provider: str = Field(min_length=1)
+    target_model: str = Field(min_length=1)
+    error_category: str = Field(min_length=1)
+    http_calls_before_fallback: int = Field(default=0, ge=0)
+    latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    final_provider: str = Field(min_length=1)
+    final_model: str = Field(min_length=1)
+
+
 class ExecutionMetrics(BaseModel):
     """Operational telemetry collected for each query execution."""
 
@@ -456,11 +472,15 @@ class ExecutionMetrics(BaseModel):
     repair_count: int = Field(default=0, ge=0)
     provider_retry_count: int = Field(default=0, ge=0)
     latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    provider: str = ""
     requested_model: str = ""
     model_id: str = ""
     retrieval_path: RetrievalPath = "none"
     native_tool_calling_used: bool = False
     deterministic_fallback_used: bool = False
+    provider_fallback_used: bool = False
+    fallback_events: list[ProviderFallbackEvent] = Field(default_factory=list)
+    provider_http_calls: dict[str, int] = Field(default_factory=dict)
     provider_error_category: str | None = None
     tool_records: list[ToolExecutionRecord] = Field(default_factory=list)
     research_diagnostics: ResearchDiagnostics | None = None

@@ -277,3 +277,41 @@ Use a larger held-out corpus with passages long enough to exercise chunk-size
 boundaries, define a consistent promotion metric in advance, and demonstrate
 better recall without scope/evidence regressions. Measure repeated latency
 under controlled conditions before making performance claims.
+
+---
+
+## ADR-010: Free-Only Multi-Provider Layer (Groq Primary + OpenRouter Fallback)
+
+### Decision
+
+Add a shared free-only provider factory in `src/agents/provider.py` supporting exactly two hosted
+free providers via native Agno adapters:
+
+- **Primary (`LLM_PROVIDER=groq`):** `agno.models.groq.Groq` with default model
+  `openai/gpt-oss-120b` (`GROQ_API_KEY`) and strict free allowlist
+  (`openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `qwen/qwen3.8-27b`).
+- **Fallback (`LLM_FALLBACK_ORDER=groq,openrouter`):** `agno.models.openrouter.OpenRouter`
+  preserving all existing OpenRouter settings and defaulting fallback to
+  `nvidia/nemotron-3.5-super-vl:free` (`OPENROUTER_API_KEY`; `:free` and `openrouter/free` only).
+
+### Rationale & Policy Boundaries
+
+- **Original assignment alignment:** OpenRouter remains fully supported and aligned with the
+  original assignment specification.
+- **Second free hosted provider:** Groq provides a fast, zero-cost hosted inference tier that
+  mitigates OpenRouter free-tier daily quota exhaustion without introducing paid APIs or local
+  model servers.
+- **Groq tool calling + structured output:** Because Groq strict structured outputs cannot be
+  combined with tool use, tool-enabled agents use normal Groq tool calling followed by the
+  existing Pydantic schema validation and one-shot repair loop (`run_agent_for_schema`).
+- **Availability-only fallback:** Automatic fallback is permitted strictly for provider
+  availability failures (`missing_api_key`, `daily_quota_exhausted`, `rate_limited` after bounded
+  retry, `connection_error`, `provider_server_error`, `model_unavailable`, `timeout`). Semantic,
+  routing, citation, numerical-evidence, calculation-provenance, prompt-injection, and
+  clarification failures never trigger fallback.
+- **Loop prevention & independent budgets:** Each provider is attempted at most once per request
+  and tracks its own `InferenceBudget` and HTTP call count (`provider_http_calls`).
+- **Single-provider evaluations:** All evaluation scripts (`eval/end_to_end_eval.py`,
+  `eval/model_selection_eval.py`) lock `llm_fallback_order=[provider]` via
+  `--provider groq|openrouter --model MODEL_ID` and never mix providers within a run.
+

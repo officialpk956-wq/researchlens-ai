@@ -84,8 +84,8 @@ def test_agent_tool_permission_boundaries() -> None:
 def test_provider_failures_no_retry_on_401_402_and_bounded_retry_on_429(tmp_path: Path) -> None:
     store, embedder, _ = _setup_security_store(tmp_path)
     try:
-        # 1. Missing API key (uses default OpenRouter factory with empty key)
-        no_key_settings = Settings(openrouter_api_key=None)
+        # 1. Missing API keys (neither Groq nor OpenRouter configured)
+        no_key_settings = Settings(_env_file=None, groq_api_key=None, openrouter_api_key=None)
         wf_nokey = build_workflow(store, embedder, settings=no_key_settings)
         res_nokey = run_query(wf_nokey, "Explain overfitting.")
         assert res_nokey.status == "error"
