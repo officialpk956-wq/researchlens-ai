@@ -523,6 +523,23 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
         eval_argv = ["--json"] if getattr(args, "json", False) else []
         return int(offline_eval_main(eval_argv))
 
+    if args.compare_all or args.mode != "vector" or args.chunk_size is not None or args.json:
+        from eval.retrieval_comparison import main as comparison_main
+
+        argv = ["--backend", args.backend, "--final-top-k", str(args.final_top_k)]
+        argv += ["--mode", args.mode]
+        if args.compare_all:
+            argv.append("--compare-all")
+        if args.chunk_size is not None:
+            argv += ["--chunk-size", str(args.chunk_size)]
+        if args.local_files_only:
+            argv.append("--local-files-only")
+        if args.json:
+            argv.append("--json")
+        if args.output_dir:
+            argv += ["--output-dir", args.output_dir]
+        return int(comparison_main(argv))
+
     cmd = [
         sys.executable,
         "-m",
@@ -605,7 +622,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--backend", choices=("bge", "fixture"), default="bge")
     p_eval.add_argument("--local-files-only", action="store_true")
     p_eval.add_argument("--final-top-k", type=int, default=4)
-    p_eval.add_argument("--json", action="store_true", help="Emit JSON for offline evaluation.")
+    p_eval.add_argument("--json", action="store_true", help="Emit a single JSON document.")
+    p_eval.add_argument("--mode", choices=("vector", "bm25", "hybrid"), default="vector")
+    p_eval.add_argument("--chunk-size", type=int, default=None)
+    p_eval.add_argument("--compare-all", action="store_true", help="Run 3 sizes x 3 modes.")
+    p_eval.add_argument("--output-dir", default=None, help="Write comparison JSON and CSV.")
 
     p_srv = sub.add_parser("serve", help="Start the local Agno AgentOS HTTP server.")
     p_srv.add_argument("--host", default="127.0.0.1")
