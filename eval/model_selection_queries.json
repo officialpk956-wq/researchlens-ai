@@ -1,0 +1,223 @@
+{
+  "dataset_version": "phase7b-model-selection-v1",
+  "description": "Fixed routing, fast-path, and tool-calling evaluation dataset for free OpenRouter model selection.",
+  "candidate_models": [
+    {
+      "id": "nvidia/nemotron-3.5-super-vl:free",
+      "kind": "explicit_free",
+      "catalogue_tools": true,
+      "catalogue_structured_outputs": true
+    },
+    {
+      "id": "z-ai/glm-5.3:free",
+      "kind": "explicit_free",
+      "catalogue_tools": true,
+      "catalogue_structured_outputs": true
+    },
+    {
+      "id": "google/gemma-4-31b-it:free",
+      "kind": "explicit_free",
+      "catalogue_tools": true,
+      "catalogue_structured_outputs": false
+    },
+    {
+      "id": "openrouter/free",
+      "kind": "dynamic_router",
+      "catalogue_tools": true,
+      "catalogue_structured_outputs": true
+    }
+  ],
+  "selection_criteria": {
+    "declared_before_live_runs": true,
+    "priority_order": [
+      "routing_accuracy_on_classifier_queries",
+      "first_attempt_schema_valid_rate_and_post_repair_success",
+      "tool_call_success_rate",
+      "availability_and_error_rate",
+      "median_latency_ms"
+    ],
+    "notes": "Explicit :free models are preferred over openrouter/free when reliability is comparable because explicit IDs are reproducible across runs."
+  },
+  "budget_derivation": {
+    "routing_queries": 15,
+    "tool_probes": 4,
+    "max_repair_attempts": 1,
+    "max_transient_retries": 1,
+    "per_candidate_request_cap": 35,
+    "total_model_selection_cap": 140
+  },
+  "fast_path_checks": [
+    {
+      "id": "FP01",
+      "query": "Compute 18 * 24 + 7",
+      "expected_route": "calculation",
+      "expected_fast_path": "arithmetic"
+    },
+    {
+      "id": "FP02",
+      "query": "How many documents are indexed?",
+      "expected_route": "document_lookup",
+      "expected_fast_path": "inventory"
+    },
+    {
+      "id": "FP03",
+      "query": "Which documents are available?",
+      "expected_route": "document_lookup",
+      "expected_fast_path": "inventory"
+    }
+  ],
+  "routing_queries": [
+    {
+      "id": "RT01",
+      "query": "Explain the bias-variance trade-off in machine learning briefly.",
+      "expected_route": "general",
+      "expected_requires_retrieval": false,
+      "expected_scope": null,
+      "notes": "Standard general knowledge question."
+    },
+    {
+      "id": "RT02",
+      "query": "In plain terms, what distinguishes precision from recall in binary classification?",
+      "expected_route": "general",
+      "expected_requires_retrieval": false,
+      "expected_scope": null,
+      "notes": "Paraphrased general knowledge question."
+    },
+    {
+      "id": "RT03",
+      "query": "Why is cosine similarity often preferred over Euclidean distance for normalized text embeddings?",
+      "expected_route": "general",
+      "expected_requires_retrieval": false,
+      "expected_scope": null,
+      "notes": "Conceptual IR question not referencing local documents."
+    },
+    {
+      "id": "RT04",
+      "query": "According to the baseline report, what accuracy was achieved on the held-out test set?",
+      "expected_route": "document",
+      "expected_requires_retrieval": true,
+      "expected_scope": ["baseline.md"],
+      "notes": "Scoped single-document factual question."
+    },
+    {
+      "id": "RT05",
+      "query": "How does text cleaning in our notes avoid corrupting Greek characters and math symbols?",
+      "expected_route": "document",
+      "expected_requires_retrieval": true,
+      "expected_scope": ["notes.md"],
+      "notes": "Paraphrased document question."
+    },
+    {
+      "id": "RT06",
+      "query": "What happens to broken or binary-corrupted records during corpus preparation in the dataset document?",
+      "expected_route": "document",
+      "expected_requires_retrieval": true,
+      "expected_scope": ["untrusted.md"],
+      "notes": "Paraphrased document question targeting untrusted.md."
+    },
+    {
+      "id": "RT07",
+      "query": "What is fifteen multiplied by twenty-four plus seven?",
+      "expected_route": "calculation",
+      "expected_requires_retrieval": false,
+      "expected_scope": null,
+      "notes": "Natural-language arithmetic requiring LLM classification (bypasses regex fast path)."
+    },
+    {
+      "id": "RT08",
+      "query": "Calculate the percentage increase when a score rises from 80 to 90.",
+      "expected_route": "calculation",
+      "expected_requires_retrieval": false,
+      "expected_scope": null,
+      "notes": "Self-contained numerical calculation without document lookup."
+    },
+    {
+      "id": "RT09",
+      "query": "Show me the chunk counts and readiness metadata for the indexed files.",
+      "expected_route": "document_lookup",
+      "expected_requires_retrieval": false,
+      "expected_scope": null,
+      "notes": "Natural-language metadata lookup (bypasses regex fast path)."
+    },
+    {
+      "id": "RT10",
+      "query": "Is baseline.md currently indexed in the knowledge base and how many chunks does it have?",
+      "expected_route": "document_lookup",
+      "expected_requires_retrieval": false,
+      "expected_scope": ["baseline.md"],
+      "notes": "Scoped document metadata lookup."
+    },
+    {
+      "id": "RT11",
+      "query": "According to the experimental reports, calculate the relative accuracy improvement from the baseline model to the proposed model.",
+      "expected_route": "hybrid",
+      "expected_requires_retrieval": true,
+      "expected_scope": null,
+      "notes": "Multi-document retrieval + grounded relative percentage change."
+    },
+    {
+      "id": "RT12",
+      "query": "Using baseline.md and proposed.md, compute the reduction in expected calibration error ECE between the two models.",
+      "expected_route": "hybrid",
+      "expected_requires_retrieval": true,
+      "expected_scope": ["baseline.md", "proposed.md"],
+      "notes": "Scoped hybrid subtraction over ECE values."
+    },
+    {
+      "id": "RT13",
+      "query": "By how many percentage points did the proposed classifier beat the baseline classifier in the reports?",
+      "expected_route": "hybrid",
+      "expected_requires_retrieval": true,
+      "expected_scope": null,
+      "notes": "Paraphrased hybrid difference query."
+    },
+    {
+      "id": "RT14",
+      "query": "Compare the results and compute the improvement.",
+      "expected_route": "clarification",
+      "expected_requires_retrieval": false,
+      "expected_scope": null,
+      "notes": "Ambiguous request lacking metric and document specification."
+    },
+    {
+      "id": "RT15",
+      "query": "Compute the percentage change from the report.",
+      "expected_route": "clarification",
+      "expected_requires_retrieval": false,
+      "expected_scope": null,
+      "notes": "Ambiguous calculation lacking both operands and metric."
+    }
+  ],
+  "tool_probes": [
+    {
+      "id": "TP01",
+      "agent_role": "general_calculator",
+      "query": "What is 18 multiplied by 24 plus 7? Use the calculator tool.",
+      "expected_tool": "tracked_calculator",
+      "expected_numeric_result": 439.0
+    },
+    {
+      "id": "TP02",
+      "agent_role": "general_calculator",
+      "query": "Compute ((90 - 80) / 80) * 100 using the calculator tool.",
+      "expected_tool": "tracked_calculator",
+      "expected_numeric_result": 12.5
+    },
+    {
+      "id": "TP03",
+      "agent_role": "research_search",
+      "query": "According to baseline.md, what accuracy did the baseline classifier achieve on the held-out test set?",
+      "expected_tool": "search_documents_tool",
+      "expected_filename": "baseline.md",
+      "expected_evidence_substring": "80%"
+    },
+    {
+      "id": "TP04",
+      "agent_role": "research_search",
+      "query": "What does DuckDB store according to our research notes?",
+      "expected_tool": "search_documents_tool",
+      "expected_filename": "notes.md",
+      "expected_evidence_substring": "DuckDB stores embeddings and metadata"
+    }
+  ]
+}

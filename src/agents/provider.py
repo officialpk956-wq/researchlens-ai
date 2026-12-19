@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -40,6 +41,7 @@ ProviderErrorCategory = Literal[
     "model_unavailable",
     "unsupported_tool_calling",
     "invalid_structured_output",
+    "budget_exhausted",
     "unknown_provider_error",
 ]
 
@@ -50,6 +52,7 @@ _NON_RETRYABLE_CATEGORIES: set[str] = {
     "access_restricted",
     "model_unavailable",
     "unsupported_tool_calling",
+    "budget_exhausted",
 }
 
 _TRANSIENT_CATEGORIES: set[str] = {
@@ -109,6 +112,8 @@ def classify_provider_exception(exc: Exception) -> ProviderExecutionError:
     msg = redact_secrets(str(exc) or type(exc).__name__)
     low = msg.lower()
 
+    if "budget exhausted" in low or "budget_exhausted" in low:
+        return ProviderExecutionError("budget_exhausted", msg)
     if isinstance(exc, TimeoutError) or "timeout" in low or "timed out" in low:
         return ProviderExecutionError("timeout", f"Provider request timed out: {msg}")
     if status_code == 401 or "401" in low or "unauthorized" in low or "invalid api key" in low:
@@ -190,7 +195,51 @@ class ModelCallTracker:
     invocations: list[dict[str, Any]] = field(default_factory=list)
 
 
-def instrument_model_for_tracking(model: Model, tracker: ModelCallTracker) -> Model:
+class InferenceBudget:
+    """Thread-safe hard cap on actual model inference invocations (tools, repairs, retries)."""
+
+    def __init__(self, max_requests: int, *, label: str = "evaluation") -> None:
+        if max_requests <= 0:
+            raise ValueError(f"max_requests must be positive, got {max_requests}")
+        self.max_requests = int(max_requests)
+        self.label = label
+        self._used = 0
+        self._lock = threading.Lock()
+
+    @property
+    def used(self) -> int:
+        with self._lock:
+            return self._used
+
+    @property
+    def remaining(self) -> int:
+        with self._lock:
+            return max(0, self.max_requests - self._used)
+
+    @property
+    def exhausted(self) -> bool:
+        with self._lock:
+            return self._used >= self.max_requests
+
+    def consume(self, count: int = 1) -> int:
+        """Reserve ``count`` inference request(s) or raise non-retryable ``budget_exhausted``."""
+        with self._lock:
+            if self._used + count > self.max_requests:
+                raise ProviderExecutionError(
+                    "budget_exhausted",
+                    f"Hard inference budget exhausted for {self.label}: "
+                    f"{self._used}/{self.max_requests} request(s) already used.",
+                )
+            self._used += count
+            return self._used
+
+
+def instrument_model_for_tracking(
+    model: Model,
+    tracker: ModelCallTracker,
+    *,
+    budget: InferenceBudget | None = None,
+) -> Model:
     """Attach a per-request invoke wrapper onto ``model`` to count every actual LLM call."""
     if not tracker.requested_model:
         tracker.requested_model = getattr(model, "id", "") or ""
@@ -198,6 +247,8 @@ def instrument_model_for_tracking(model: Model, tracker: ModelCallTracker) -> Mo
     original_invoke = model.invoke
 
     def tracked_invoke(*args: Any, **kwargs: Any) -> ModelResponse:
+        if budget is not None:
+            budget.consume(1)
         tracker.llm_call_count += 1
         t0 = time.perf_counter()
         response = original_invoke(*args, **kwargs)

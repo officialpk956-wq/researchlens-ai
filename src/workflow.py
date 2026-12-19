@@ -39,6 +39,7 @@ from src.agents.general_agent import (
     create_general_agent,
 )
 from src.agents.provider import (
+    InferenceBudget,
     ModelCallTracker,
     ProviderExecutionError,
     create_openrouter_model,
@@ -351,6 +352,7 @@ def build_workflow(
     sleep_fn: Callable[[float], None] = time.sleep,
     default_allowed_document_ids: list[str] | None = None,
     runs_log_path: Path | None = None,
+    inference_budget: InferenceBudget | None = None,
 ) -> Workflow:
     """Build the authoritative native Agno Workflow for ResearchLens AI."""
     cfg = settings or store.settings or get_settings()
@@ -364,7 +366,7 @@ def build_workflow(
 
     def _new_tracked_model(ctx: RequestContext) -> Model:
         model = model_factory() if model_factory is not None else create_openrouter_model(cfg)
-        return instrument_model_for_tracking(model, ctx.tracker)
+        return instrument_model_for_tracking(model, ctx.tracker, budget=inference_budget)
 
     # ------------------------------------------------------------------
     # STEP 1: Fast-path Calculator Step (0 LLM calls, 0 retrieval calls)
