@@ -108,3 +108,21 @@ Example sanitized JSONL line:
 - **Live OpenRouter inference:** Remains **BLOCKED/PENDING** until a valid `OPENROUTER_API_KEY` is configured; all HTTP and CLI LLM-route tests in Phase 6 use deterministic `ScriptedAgnoModel` fixtures while fast paths, DuckDB persistence, SQLite sessions, traces, and BGE retrieval run against real local backends.
 - **No conversation memory:** Multi-turn chat shares a `session_id` for history inspection only; each query executes independently.
 - **Upstream Agno 3.3.4 OpenAPI warning:** `Duplicate Operation ID get_config` originates from upstream `agno/os/routers/components/components.py` and is left unsuppressed.
+
+---
+
+## 9. Phase 6 Corrective Engineering Pass
+
+An independent audit of commit `7524115` identified one confirmed evaluation-path mismatch and two verification gaps:
+
+### 1. Production-Workflow Offline Evaluator (`eval/offline_eval.py`)
+- **Before:** `cli.py evaluate offline` invoked `offline_test.py` → `colab_runner.run()` → legacy `Coordinator`, bypassing the production Agno Workflow.
+- **After:** `cli.py evaluate offline [--json]` now executes `eval/offline_eval.py`, which runs 10 deterministic cases (`W01`–`W10`) through the real native Agno Workflow (`src.workflow.build_workflow` + `run_query`) against an isolated temporary DuckDB database, real calculator/doc_lookup/evidence validation/grounded calculation, and `OfflineScriptedModel` + `OfflineHashEmbeddingService` (`external_http_inference_calls = 0`, zero OpenRouter calls). `tests/test_offline_eval.py` patches `Coordinator.ask` to fail if ever called, proving zero silent fallback. Legacy `offline_test.py` remains intact for backward-compatible contract coverage.
+
+### 2. Independent Offline Test Investigation
+- Re-executed `pytest -q -p no:cacheprovider tests/test_agentos_http.py tests/test_cli.py` with `OPENROUTER_API_KEY=""`, `HF_HUB_OFFLINE=1`, and `TRANSFORMERS_OFFLINE=1`: **9 passed, 0 failed**. No application logic, test ordering, DuckDB lock, or network defect was reproduced locally.
+
+### 3. Agno 3.3.4 SSE Streaming (`stream=true`) & `RequestContext` Isolation
+- Verified `POST /workflows/researchlens-workflow/runs` with `stream=true` (`text/event-stream; charset=utf-8`) across all 7 required scenarios (arithmetic, inventory, general, document with evidence, hybrid 80→90, abstention, controlled 401 failure) in `tests/test_agentos_http.py`: each run emits standard SSE events ending in exactly one `WorkflowCompleted` event, writes exactly one sanitized JSONL line, persists session history, and executes zero duplicate tool calls.
+- Hardened `router_selector` in `src/workflow.py` with `managed_by_caller: bool`: direct AgentOS HTTP requests (`managed_by_caller=False`) always allocate a fresh server-owned `RequestContext` at router entry (even if a prior request crashed before `finalize_step`). Verified zero leakage across failed-then-successful HTTP requests and synchronized overlapping concurrent HTTP requests (`ThreadPoolExecutor` + `Barrier`).
+

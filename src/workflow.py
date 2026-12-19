@@ -254,6 +254,7 @@ class RequestContext:
     started_monotonic: float
     deadline_monotonic: float
     session_id: str | None = None
+    managed_by_caller: bool = False
     tracker: ModelCallTracker = field(default_factory=ModelCallTracker)
     routing_decision: RoutingDecision | None = None
     effective_scope: list[str] | None = None
@@ -1074,7 +1075,20 @@ def build_workflow(
     # NATIVE AGNO ROUTER SELECTOR
     # ------------------------------------------------------------------
     def router_selector(step_input: StepInput) -> Step | list[Step]:
-        ctx = _ctx(step_input)
+        # On direct AgentOS HTTP requests (managed_by_caller=False), ALWAYS allocate a fresh
+        # server-owned RequestContext at router entry so a prior crashed/aborted request on the
+        # same worker thread can never leak stale state into the next request.
+        existing = _ACTIVE_REQUEST_CTX.get()
+        if existing is None or not existing.managed_by_caller:
+            fresh = _create_server_request_context(
+                step_input,
+                default_allowed_document_ids=default_allowed_document_ids,
+                timeout_seconds=float(cfg.request_timeout),
+            )
+            _ACTIVE_REQUEST_CTX.set(fresh)
+            ctx = fresh
+        else:
+            ctx = existing
 
         # 1. Deterministic fast paths (0 LLM calls, 0 retrieval calls)
         fast = detect_fast_path(ctx.query)
@@ -1230,6 +1244,7 @@ def run_query(
         started_monotonic=now,
         deadline_monotonic=now_mono + max(0.1, timeout_s),
         session_id=eff_session_id,
+        managed_by_caller=True,
     )
 
     token = _ACTIVE_REQUEST_CTX.set(ctx)

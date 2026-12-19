@@ -29,7 +29,7 @@ from rich.table import Table
 from rich.text import Text
 
 from src.agents.provider import redact_secrets
-from src.config import ROOT, Settings, get_settings
+from src.config import Settings, get_settings
 from src.rag.chunking import DeterministicTestTokenizer, load_hf_tokenizer
 from src.rag.embeddings import BGEEmbeddingService, OfflineHashEmbeddingService
 from src.rag.ingest import ingest, ingest_file
@@ -518,8 +518,10 @@ def _cmd_chat(
 
 def _cmd_evaluate(args: argparse.Namespace) -> int:
     if args.suite == "offline":
-        proc = subprocess.run([sys.executable, str(ROOT / "offline_test.py")], check=False)
-        return int(proc.returncode)
+        from eval.offline_eval import main as offline_eval_main
+
+        eval_argv = ["--json"] if getattr(args, "json", False) else []
+        return int(offline_eval_main(eval_argv))
 
     cmd = [
         sys.executable,
@@ -598,11 +600,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("--session-id", default=None)
     _add_db_opts(p_chat)
 
-    p_eval = sub.add_parser("evaluate", help="Run retrieval or offline contract evaluation.")
+    p_eval = sub.add_parser("evaluate", help="Run retrieval or offline workflow evaluation.")
     p_eval.add_argument("suite", choices=("retrieval", "offline"))
     p_eval.add_argument("--backend", choices=("bge", "fixture"), default="bge")
     p_eval.add_argument("--local-files-only", action="store_true")
     p_eval.add_argument("--final-top-k", type=int, default=4)
+    p_eval.add_argument("--json", action="store_true", help="Emit JSON for offline evaluation.")
 
     p_srv = sub.add_parser("serve", help="Start the local Agno AgentOS HTTP server.")
     p_srv.add_argument("--host", default="127.0.0.1")

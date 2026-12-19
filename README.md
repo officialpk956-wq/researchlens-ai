@@ -1,6 +1,6 @@
 # ResearchLens
 
-Ask document questions, inspect verbatim evidence and calculate the relative change between two reported accuracies. This small implementation uses an **OpenAI-compatible OpenRouter adapter**, not Agno or AgentOS. It implements two separately permissioned agents and an explicit routing coordinator. The optional CLI is the interface.
+Ask document questions, inspect verbatim evidence, and perform grounded calculations over indexed reports. The production application uses **Agno 3.3.4 (`Workflow`, `Router`, specialist `Agent`s, and `AgentOS`)**, local **DuckDB** exact cosine retrieval (`BAAI/bge-small-en-v1.5`, 384-d), deterministic Phase 4 evidence & calculation validation, an **AgentOS HTTP runtime** (`app.py`), and a **Rich CLI** (`cli.py`).
 
 ## Run from Windows cmd.exe
 
@@ -27,7 +27,7 @@ For live Colab execution:
     python colab_runner.py --ask "What does DuckDB store in our notes?"
     python colab_runner.py
 
-For offline plumbing checks install duckdb and Pydantic 2, then run python offline_test.py. This uses real DuckDB, scripted agent replies and hashed word vectors. It measures no live model quality.
+For deterministic production-workflow offline verification (0 external HTTP calls, no API key required), run `.venv\Scripts\python.exe cli.py evaluate offline` (or `--json`). Legacy 9-case contract checks remain available via `python offline_test.py`. Neither offline suite measures live LLM accuracy.
 
 ## Query path
 
@@ -52,17 +52,17 @@ flowchart TD
 
 | Area | Implementation and trade-off |
 |---|---|
-| Core agent and orchestration | src/agents/coordinator.py bypasses classification for arithmetic and inventory. Other questions use a validated model decision. Explicit Python dispatch keeps dependencies small but lacks Agno traces. |
-| Agent design | src/agents/retriever_agent.py selects quotes. src/agents/general_agent.py handles explanations, calculator and inventory. Only validated percentage facts cross the hybrid boundary. |
-| Ingestion | src/rag/ingest.py reads PDF pages, Markdown sections and text. SHA-256 avoids duplicate content. BGE token windows use 350 tokens with 50 overlap. Scans require external OCR. |
-| Vector search | src/rag/store.py batches local BGE-small-en-v1.5 embeddings into FLOAT[384] vectors. Exact cosine ranking is simple for a small corpus. No BM25 or reranking claims. |
-| Tools | src/tools/calculator.py restricts AST arithmetic. src/tools/doc_lookup.py runs fixed metadata SQL. Both validate Pydantic inputs and outputs. |
-| Transparency | JSON includes agent, route, rag_used, retrieved_chunks, tools, answer and llm_calls. Chunks are accepted evidence, not rejected candidates. Quotes must occur in the returned ID. Page is null for non-PDF files. |
-| Model failures | src/client.py reads the key at runtime and retries malformed JSON once. Provider failures fail the case and do not silently use paid models. |
-| Evaluation | colab_runner.py checks eval/queries.json against actual DuckDB rows, source names, tool sequence, route, agent, answer and fast-path request counts. |
+| Core agent and orchestration | `src/workflow.py` implements a native Agno 3.3.4 `Workflow` + `Router` with deterministic fast paths for pure arithmetic and inventory, `CoordinatorAgent` routing, local SQLite sessions, and Agno tracing. |
+| Agent design | Least-privilege specialist agents: `CoordinatorAgent` (no tools), `ResearchAgent` (`search_documents` only), and `GeneralAgent` (`calculator`/`doc_lookup`, never semantic retrieval). Only deterministically validated facts cross the hybrid calculation boundary. |
+| Ingestion | `src/rag/ingest.py` reads PDF pages, Markdown sections, and TXT files with BGE token chunking (350/50), SHA-256 canonical-first deduplication, transactional replacement, and embedding invalidation. Scans require external OCR. |
+| Vector search | `src/rag/store.py`, `embeddings.py`, and `retrieve.py` run local `BAAI/bge-small-en-v1.5` (`FLOAT[384]`) exact cosine ranking in DuckDB. Measured baseline (`eval/retrieval_eval.py`, 25 queries): `Recall@1=0.7391`, `Recall@4=0.9565`, `Hit@4=0.9565`, `MRR@4=0.8804`, `MultiDocCov@4=1.0000` (`R13` `MARGIN_M` miss preserved). |
+| Tools | `src/tools/calculator.py` (restricted AST Decimal), `src/tools/doc_lookup.py` (parameterized metadata SQL), and `src/tools/search_documents.py` (application-scoped retrieval) validate all inputs/outputs with Pydantic v2. |
+| Runtime & UI | `app.py` exposes `researchlens-workflow` via Agno AgentOS (`127.0.0.1:7777`, SSE streaming + non-streaming); `cli.py` provides Rich CLI commands (`doctor`, `ingest`, `documents`, `ask`, `chat`, `evaluate`, `serve`). |
+| Model failures | `src/agents/provider.py` configures Agno `OpenRouter(retries=0, max_retries=0)` with free-only models, bounded transient retries (never retrying 401/402/403), 1-shot malformed-JSON repair, and 1:1 HTTP call accounting. |
+| Verification status | Real BGE retrieval, deterministic production-workflow offline evaluation (10/10), AgentOS HTTP (streaming & non-streaming), and CLI tests are verified locally. Live OpenRouter inference and hosted Control Plane browser UI verification remain pending credentials/browser testing. |
 
 ## Reading the results
 
 Every test prints a JSON line. An empty failed_checks list means the specified checks passed. Cases cover the three original requests, document count and list, baseline, hybrid, unsupported salary and an embedded instruction. With 80% baseline and 90% proposed, expect 12.5% relative improvement and 10 percentage points. Inspect both quoted sources. General-answer checks are keyword checks, so read the explanation for accuracy. Require LIVE 9 / 9 passed and VERIFIED_ALL_QUERIES from the sync command.
 
-Offline fixture checks passed locally on nine cases. Live Colab, OpenRouter and BGE results are unverified. The four tiny sample files fit in the four-candidate window, so this suite does not establish retrieval ranking quality. The instruction filter handles the sample attack only. Quotation matching does not guarantee relevance. Hybrid arithmetic supports the baseline/proposed percentage comparison only. The index is append-only. If changing sample files use a fresh database to avoid stale rows. Keep evaluation fixtures separate from additional user documents.
+Local BGE-small-en-v1.5 retrieval (`Recall@4=0.9565`, `MRR@4=0.8804`, `MultiDocCov@4=1.0000`, `R13` `MARGIN_M` miss preserved), deterministic production-workflow offline evaluation (`10/10`), legacy offline contract checks (`9/9`), and local AgentOS HTTP (SSE & non-streaming) + Rich CLI suites are verified. Live OpenRouter inference and hosted AgentOS Control Plane browser UI verification remain pending. Keep evaluation fixtures separate from additional user documents.

@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -453,3 +456,304 @@ def test_agentos_http_fresh_process_trace_and_span_persistence(tmp_path: Path) -
     assert {"agno_sessions", "agno_runs", "agno_traces", "agno_spans"}.issubset(
         set(result["tables"])
     )
+
+
+def _consume_sse_events(body: str) -> list[tuple[str, dict[str, Any]]]:
+    """Parse standard Server-Sent Events (event: ... / data: ...) into (event_name, json_dict)."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    cur_event = ""
+    for line in body.splitlines():
+        if line.startswith("event:"):
+            cur_event = line.split(":", 1)[1].strip()
+        elif line.startswith("data:"):
+            raw = line.split(":", 1)[1].strip()
+            if raw:
+                events.append((cur_event, json.loads(raw)))
+    return events
+
+
+def test_agentos_http_sse_streaming_all_seven_scenarios(tmp_path: Path) -> None:
+    """Task 3: Verify SSE streaming (stream=true) across all 7 required scenarios."""
+    kb_path = tmp_path / "sse_kb.duckdb"
+    os_path = tmp_path / "sse_os.db"
+    runs_log = tmp_path / "sse_runs.jsonl"
+    ids = _seed_knowledge_db(kb_path, tmp_path)
+
+    base_q = "The baseline classifier achieved 80% accuracy on the held-out test set."
+    prop_q = "The proposed classifier achieved 90% accuracy on the same held-out test set."
+
+    class _Auth401Error(RuntimeError):
+        status_code = 401
+
+    scripts = [
+        # 3. General
+        [
+            json_response(
+                {
+                    "route": "general",
+                    "requires_retrieval": False,
+                    "required_tools": [],
+                    "document_scope": None,
+                    "routing_reason": "General ML question.",
+                }
+            )
+        ],
+        [json_response({"answer": "Gradient descent minimizes loss iteratively."})],
+        # 4. Document with evidence
+        [
+            json_response(
+                {
+                    "route": "document",
+                    "requires_retrieval": True,
+                    "required_tools": ["search_documents"],
+                    "document_scope": [ids["baseline"]],
+                    "routing_reason": "Baseline accuracy question.",
+                }
+            )
+        ],
+        [
+            tool_call_response("search_documents_tool", {"query": "baseline accuracy", "top_k": 4}),
+            json_response(
+                {
+                    "sufficient_evidence": True,
+                    "answer": "Baseline achieved 80% accuracy [C1].",
+                    "citations": [{"chunk_id": ids["baseline_cid"], "quote": base_q}],
+                    "facts": [],
+                }
+            ),
+        ],
+        # 5. Hybrid grounded calculation
+        [
+            json_response(
+                {
+                    "route": "hybrid",
+                    "requires_retrieval": True,
+                    "required_tools": ["search_documents", "calculator"],
+                    "document_scope": [ids["baseline"], ids["proposed"]],
+                    "routing_reason": "Hybrid accuracy calculation.",
+                }
+            )
+        ],
+        [
+            tool_call_response(
+                "search_documents_tool", {"query": "baseline proposed accuracy", "top_k": 4}
+            ),
+            json_response(
+                {
+                    "sufficient_evidence": True,
+                    "answer": "Baseline 80%, proposed 90%.",
+                    "citations": [
+                        {"chunk_id": ids["baseline_cid"], "quote": base_q},
+                        {"chunk_id": ids["proposed_cid"], "quote": prop_q},
+                    ],
+                    "facts": [
+                        {
+                            "name": "baseline_accuracy",
+                            "value": 80,
+                            "unit": "%",
+                            "source_chunk": ids["baseline_cid"],
+                            "quote": base_q,
+                            "context": "held-out test set",
+                            "metric_direction": "higher_is_better",
+                        },
+                        {
+                            "name": "proposed_accuracy",
+                            "value": 90,
+                            "unit": "%",
+                            "source_chunk": ids["proposed_cid"],
+                            "quote": prop_q,
+                            "context": "held-out test set",
+                            "metric_direction": "higher_is_better",
+                        },
+                    ],
+                }
+            ),
+        ],
+        [
+            json_response(
+                {
+                    "can_calculate": True,
+                    "operation": "relative_percentage_change",
+                    "operand_names": ["baseline_accuracy", "proposed_accuracy"],
+                    "precision": 4,
+                    "explanation": "Compute relative improvement.",
+                }
+            )
+        ],
+        # 6. Evidence-aware abstention
+        [
+            json_response(
+                {
+                    "route": "document",
+                    "requires_retrieval": True,
+                    "required_tools": ["search_documents"],
+                    "document_scope": [ids["baseline"]],
+                    "routing_reason": "Document lookup.",
+                }
+            )
+        ],
+        [
+            tool_call_response("search_documents_tool", {"query": "author salary", "top_k": 4}),
+            json_response(
+                {
+                    "sufficient_evidence": False,
+                    "answer": "Not mentioned.",
+                    "citations": [],
+                    "facts": [],
+                }
+            ),
+        ],
+        # 7. Controlled provider failure (401)
+        [_Auth401Error("401 Unauthorized")],
+    ]
+
+    app, runtime = create_app(
+        knowledge_db_path=kb_path,
+        agno_db_path=os_path,
+        runs_log_path=runs_log,
+        embedding_backend="fixture",
+        model_factory=make_scripted_model_factory(scripts),
+        allowed_document_ids=[ids["baseline"], ids["proposed"]],
+        enable_tracing=False,
+    )
+
+    def _post_sse(client: TestClient, message: str, session_id: str) -> dict[str, Any]:
+        with client.stream(
+            "POST",
+            "/workflows/researchlens-workflow/runs",
+            data={"message": message, "stream": "true", "session_id": session_id},
+        ) as resp:
+            assert resp.status_code == 200
+            assert "text/event-stream" in resp.headers.get("content-type", "")
+            body = "".join(resp.iter_text())
+        events = _consume_sse_events(body)
+        completed = [data for name, data in events if name == "WorkflowCompleted"]
+        # Exactly one WorkflowCompleted event (no duplicate final response)
+        assert len(completed) == 1
+        content = completed[0]["content"]
+        return json.loads(content) if isinstance(content, str) else content
+
+    with TestClient(app) as client:
+        # 1. Pure arithmetic
+        c1 = _post_sse(client, "Compute 18 * 24 + 7", "sse-1")
+        assert c1["answer"] == "439"
+        assert c1["execution_metrics"]["calculator_call_count"] == 1
+        assert c1["execution_metrics"]["llm_call_count"] == 0
+
+        # 2. Document lookup
+        c2 = _post_sse(client, "Which documents are available?", "sse-1")
+        assert "baseline.md" in c2["answer"] and "restricted.md" not in c2["answer"]
+        assert c2["execution_metrics"]["lookup_call_count"] == 1
+        assert c2["execution_metrics"]["llm_call_count"] == 0
+
+        # 3. General
+        c3 = _post_sse(client, "Explain gradient descent.", "sse-2")
+        assert c3["route"] == "general" and c3["rag_used"] is False
+        assert c3["execution_metrics"]["llm_call_count"] == 2
+
+        # 4. Document with evidence
+        c4 = _post_sse(client, "What accuracy did baseline achieve?", "sse-2")
+        assert c4["route"] == "document" and "80%" in c4["answer"] and "Evidence:" in c4["answer"]
+        assert c4["execution_metrics"]["retrieval_count"] == 1
+
+        # 5. Hybrid grounded calculation
+        c5 = _post_sse(client, "Calculate relative accuracy improvement.", "sse-2")
+        assert c5["route"] == "hybrid" and "12.5 %" in c5["answer"]
+        assert "10 percentage points" in c5["answer"] and "Evidence:" in c5["answer"]
+        assert c5["execution_metrics"]["calculator_call_count"] == 1
+        assert c5["execution_metrics"]["retrieval_count"] == 1
+
+        # 6. Evidence-aware abstention
+        c6 = _post_sse(client, "What is the author's salary?", "sse-3")
+        assert c6["status"] == "insufficient_evidence"
+        assert "No supporting passages accepted." in c6["answer"]
+
+        # 7. Controlled provider failure
+        c7 = _post_sse(client, "Explain attention.", "sse-3")
+        assert c7["status"] == "error"
+        assert c7["execution_metrics"]["provider_error_category"] == "authentication_error"
+        assert "Traceback" not in c7["answer"]
+
+        # Verify session persistence across SSE runs
+        sessions = client.get("/sessions", params={"type": "workflow"}).json()["data"]
+        assert {"sse-1", "sse-2", "sse-3"}.issubset({s["session_id"] for s in sessions})
+
+    # Verify exactly 7 JSONL records (1 per completed SSE run, zero RequestContext leakage)
+    jsonl_lines = [
+        json.loads(ln) for ln in runs_log.read_text(encoding="utf-8").splitlines() if ln.strip()
+    ]
+    assert len(jsonl_lines) == 7
+    assert len({r["run_id"] for r in jsonl_lines}) == 7
+
+
+def test_request_context_isolation_failures_and_overlapping_http_requests(tmp_path: Path) -> None:
+    """Task 4: Verify zero state leakage across failures, changing scopes, and overlapping runs."""
+    kb_path = tmp_path / "iso_kb.duckdb"
+    os_path = tmp_path / "iso_os.db"
+    runs_log = tmp_path / "iso_runs.jsonl"
+    ids = _seed_knowledge_db(kb_path, tmp_path)
+
+    # 1. Failed request followed by successful request on the same HTTP app
+    class _BoomError(RuntimeError):
+        status_code = 401
+
+    app_rec, rt_rec = create_app(
+        knowledge_db_path=kb_path,
+        agno_db_path=os_path,
+        runs_log_path=runs_log,
+        embedding_backend="fixture",
+        model_factory=make_scripted_model_factory([[_BoomError("401 Unauthorized")]]),
+        allowed_document_ids=[ids["baseline"], ids["proposed"]],
+        enable_tracing=False,
+    )
+    with TestClient(app_rec) as client:
+        r_fail = client.post(
+            "/workflows/researchlens-workflow/runs",
+            data={"message": "Explain transformers.", "stream": "false", "session_id": "s-rec"},
+        )
+        c_fail = _parse_workflow_content(r_fail.json())
+        assert c_fail["status"] == "error"
+
+        r_ok = client.post(
+            "/workflows/researchlens-workflow/runs",
+            data={"message": "Compute 9 * 9", "stream": "false", "session_id": "s-rec"},
+        )
+        c_ok = _parse_workflow_content(r_ok.json())
+        assert c_ok["status"] == "answered"
+        assert c_ok["answer"] == "81"
+        assert c_ok["execution_metrics"]["llm_call_count"] == 0
+        assert c_ok["execution_metrics"].get("provider_error_category") is None
+        assert c_ok["execution_metrics"]["run_id"] != c_fail["execution_metrics"]["run_id"]
+
+    # 2. Two overlapping concurrent HTTP requests (synchronized with a Barrier)
+    barrier = threading.Barrier(2, timeout=5.0)
+    app_ov, rt_ov = create_app(
+        knowledge_db_path=kb_path,
+        agno_db_path=tmp_path / "ov_os.db",
+        runs_log_path=tmp_path / "ov_runs.jsonl",
+        embedding_backend="fixture",
+        model_factory=make_scripted_model_factory([]),
+        allowed_document_ids=[ids["baseline"], ids["proposed"]],
+        enable_tracing=False,
+    )
+
+    def _call_concurrent(expr: str, sess: str) -> dict[str, Any]:
+        with TestClient(app_ov) as c:
+            barrier.wait()
+            time.sleep(0.01)
+            r = c.post(
+                "/workflows/researchlens-workflow/runs",
+                data={"message": f"Compute {expr}", "stream": "false", "session_id": sess},
+            )
+            assert r.status_code == 200
+            return _parse_workflow_content(r.json())
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_call_concurrent, "11 * 11", "ov-1")
+        f2 = pool.submit(_call_concurrent, "12 * 12", "ov-2")
+        res1, res2 = f1.result(), f2.result()
+
+    assert res1["answer"] == "121" and res1["query"] == "Compute 11 * 11"
+    assert res2["answer"] == "144" and res2["query"] == "Compute 12 * 12"
+    assert res1["execution_metrics"]["run_id"] != res2["execution_metrics"]["run_id"]
+    rt_ov.close()
