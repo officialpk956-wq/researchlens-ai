@@ -1,10 +1,64 @@
-import re
-from typing import Literal
+"""ResearchLens Coordinator Agent (Agno-native intent classifier + legacy offline adapter)."""
 
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Literal
+
+from agno.agent import Agent
+from agno.models.base import Model
 from pydantic import BaseModel
 
 from src.agents.general_agent import GeneralAgent
+from src.agents.prompts import COORDINATOR_INSTRUCTIONS
 from src.agents.retriever_agent import RetrieverAgent, accuracy_facts
+from src.schemas import DocumentMetadata, RoutingDecision
+
+
+def create_coordinator_agent(model: Model) -> Agent:
+    """Create the Agno Coordinator Agent with ZERO business tools (intent routing only)."""
+    return Agent(
+        name="CoordinatorAgent",
+        model=model,
+        instructions=list(COORDINATOR_INSTRUCTIONS),
+        tools=[],
+        markdown=False,
+        telemetry=False,
+    )
+
+
+def build_coordinator_prompt(
+    query: str,
+    available_docs: list[DocumentMetadata],
+    permitted_scope: list[str] | None,
+) -> str:
+    """Build a minimal metadata-only routing prompt (never includes document chunk text)."""
+    doc_inventory = [
+        {
+            "document_id": d.document_id,
+            "filename": d.filename,
+            "file_type": d.file_type,
+            "status": d.ingestion_status,
+        }
+        for d in available_docs
+    ]
+    payload = {
+        "user_query": query,
+        "available_documents": doc_inventory,
+        "permitted_document_scope": permitted_scope,
+        "response_schema": RoutingDecision.model_json_schema(),
+    }
+    return (
+        "Classify the user query into exactly one route and return ONLY valid JSON matching "
+        "RoutingDecision.\n"
+        f"{json.dumps(payload, separators=(',', ':'))}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Legacy compatibility adapter (retained solely for offline_test.py contract)
+# ---------------------------------------------------------------------------
 
 
 class Decision(BaseModel):
@@ -15,12 +69,14 @@ class Decision(BaseModel):
 
 
 class Coordinator:
-    def __init__(self, client, store):
+    """Legacy Phase 0 adapter preserved for offline_test.py backward compatibility."""
+
+    def __init__(self, client: Any, store: Any) -> None:
         self.client = client
         self.general = GeneralAgent(client, store.db)
         self.research = RetrieverAgent(client, store)
 
-    def decide(self, query):
+    def decide(self, query: str) -> Decision:
         text = query.strip().lower().rstrip("?.")
         math = re.fullmatch(r"(?:(?:compute|calculate|what is)\s+)?([0-9+*/.() -]+)", text)
         if math and re.search(r"\d", math[1]):
@@ -43,7 +99,7 @@ class Coordinator:
             query,
         )
 
-    def ask(self, query):
+    def ask(self, query: str) -> dict[str, Any]:
         before = self.client.calls
         decision = self.decide(query)
         route = decision.route

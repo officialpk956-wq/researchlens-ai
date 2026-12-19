@@ -1,11 +1,17 @@
+"""Unified runner for offline contract checks and native Agno Workflow live execution."""
+
+from __future__ import annotations
+
 import argparse
 import json
 
 from src.agents.coordinator import Coordinator
-from src.client import Client
-from src.config import ROOT
+from src.config import ROOT, get_settings
+from src.rag.chunking import load_hf_tokenizer
+from src.rag.embeddings import BGEEmbeddingService
 from src.rag.ingest import ingest
 from src.rag.store import Store
+from src.workflow import build_workflow, run_query
 
 
 def verify(case, response, db):
@@ -53,6 +59,7 @@ def verify(case, response, db):
 
 
 def run(client, offline=False, question=None):
+    """Preserve offline_test.py contract runner when called with Fixture(offline=True)."""
     print("Loading vector store", flush=True)
     store = Store(":memory:" if offline else ROOT / "knowledge.duckdb", offline)
     try:
@@ -86,8 +93,49 @@ def run(client, offline=False, question=None):
         store.db.close()
 
 
+def run_live_workflow(question: str | None = None, *, local_files_only: bool = False) -> None:
+    """Execute live queries through the authoritative native Agno Workflow."""
+    settings = get_settings()
+    print("Loading DuckDB store and BGE embeddings", flush=True)
+    store = Store(ROOT / "knowledge.duckdb", load_embedding_model=False)
+    try:
+        tokenizer = load_hf_tokenizer(settings.embedding_model, local_files_only=local_files_only)
+        embedder = BGEEmbeddingService(
+            model_name=settings.embedding_model,
+            local_files_only=local_files_only,
+        )
+        print("Indexing sample documents", flush=True)
+        ingest(
+            store,
+            ROOT / "data" / "sample_docs",
+            settings=settings,
+            tokenizer=tokenizer,
+            generate_embeddings=False,
+        )
+        store.embed_pending_documents(embedder)
+
+        workflow = build_workflow(store, embedder, settings=settings)
+        if question:
+            resp = run_query(workflow, question)
+            print(resp.model_dump_json(indent=2), flush=True)
+            return
+
+        cases = json.loads((ROOT / "eval/queries.json").read_text(encoding="utf-8"))
+        for case in cases:
+            print("QUERY", case["id"], case["query"], flush=True)
+            resp = run_query(workflow, case["query"])
+            print(resp.model_dump_json(), flush=True)
+    finally:
+        store.close()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--ask")
+    parser.add_argument("--ask", help="Run a single query through the native Agno workflow.")
+    parser.add_argument(
+        "--local-files-only",
+        action="store_true",
+        help="Load cached BGE weights without contacting Hugging Face Hub.",
+    )
     args = parser.parse_args()
-    run(Client(), question=args.ask)
+    run_live_workflow(question=args.ask, local_files_only=args.local_files_only)

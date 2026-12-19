@@ -70,7 +70,7 @@ class RoutingDecision(BaseModel):
     route: QueryRoute
     requires_retrieval: bool
     required_tools: list[ToolName] = Field(default_factory=list)
-    document_scope: list[str] = Field(default_factory=list)
+    document_scope: list[str] | None = None
     routing_reason: str = Field(min_length=1, max_length=500)
 
     @field_validator("required_tools")
@@ -82,7 +82,9 @@ class RoutingDecision(BaseModel):
 
     @field_validator("document_scope")
     @classmethod
-    def _validate_document_scope(cls, scope: list[str]) -> list[str]:
+    def _validate_document_scope(cls, scope: list[str] | None) -> list[str] | None:
+        if scope is None:
+            return None
         cleaned = [item.strip() for item in scope if item.strip()]
         if len(cleaned) != len(scope):
             raise ValueError("document_scope entries must be non-empty strings")
@@ -285,6 +287,8 @@ class ResearchResult(BaseModel):
     retrieved_chunks: list[RetrievedChunk] = Field(default_factory=list)
     extracted_facts: list[ExtractedFact] = Field(default_factory=list)
     citations: list[str] = Field(default_factory=list)
+    missing_information: list[str] = Field(default_factory=list)
+    conflicts: list[str] = Field(default_factory=list)
     abstention_reason: str | None = None
 
     @model_validator(mode="after")
@@ -392,18 +396,40 @@ class DocumentLookupOutput(BaseModel):
     error_message: str | None = None
 
 
+class ToolExecutionRecord(BaseModel):
+    """Structured telemetry record for a single deterministic tool invocation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tool_name: ToolName
+    success: bool
+    latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    summary: str = Field(min_length=1)
+    error_code: str | None = None
+
+
 class ExecutionMetrics(BaseModel):
     """Operational telemetry collected for each query execution."""
 
     model_config = ConfigDict(extra="forbid")
 
     run_id: str = Field(min_length=1)
+    route: str | None = None
+    steps_executed: list[str] = Field(default_factory=list)
     llm_call_count: int = Field(default=0, ge=0)
     retrieval_count: int = Field(default=0, ge=0)
+    calculator_call_count: int = Field(default=0, ge=0)
+    lookup_call_count: int = Field(default=0, ge=0)
     repair_count: int = Field(default=0, ge=0)
+    provider_retry_count: int = Field(default=0, ge=0)
     latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    requested_model: str = ""
     model_id: str = ""
     retrieval_path: RetrievalPath = "none"
+    native_tool_calling_used: bool = False
+    deterministic_fallback_used: bool = False
+    provider_error_category: str | None = None
+    tool_records: list[ToolExecutionRecord] = Field(default_factory=list)
 
 
 class FinalResponse(BaseModel):
@@ -591,13 +617,58 @@ class GroundedCalculationResult(BaseModel):
     error_message: str | None = None
 
 
-class ToolExecutionRecord(BaseModel):
-    """Structured telemetry record for a single deterministic tool invocation."""
+class CandidateResearchOutput(BaseModel):
+    """Minimal model-facing structured output proposed by the Research Agent before validation."""
 
     model_config = ConfigDict(extra="forbid")
 
-    tool_name: ToolName
-    success: bool
-    latency_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
-    summary: str = Field(min_length=1)
-    error_code: str | None = None
+    sufficient_evidence: bool
+    answer: str = Field(min_length=1)
+    citations: list[CandidateCitation] = Field(default_factory=list)
+    facts: list[ExtractedFact] = Field(default_factory=list)
+    missing_information: list[str] = Field(default_factory=list)
+    conflicts: list[str] = Field(default_factory=list)
+
+
+class HybridCalculationDecision(BaseModel):
+    """Minimal model-facing calculation plan selected by the General Agent over validated facts."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    can_calculate: bool
+    operation: CalculationOperation | None = None
+    operand_names: list[str] | None = None
+    precision: int = Field(default=4, ge=0, le=12)
+    explanation: str = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_plan(self) -> HybridCalculationDecision:
+        if self.can_calculate:
+            if self.operation is None:
+                raise ValueError("can_calculate=True requires an approved operation")
+            if self.operand_names is None or len(self.operand_names) != 2:
+                raise ValueError("can_calculate=True requires exactly two operand_names")
+        return self
+
+
+class GeneralAnswerOutput(BaseModel):
+    """Minimal model-facing output produced by the General Agent for general/arithmetic routes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    answer: str = Field(min_length=1)
+    calculation_expression: str | None = None
+
+
+class ResearchHandoff(BaseModel):
+    """Application-controlled structured handoff from Research Step to General Step."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(min_length=1)
+    research_result: ResearchResult
+    validation_result: EvidenceValidationResult
+    retrieval_result: RetrievalResult
+    allowed_document_ids: list[str] | None = None
+    fallback_used: bool = False
+    warnings: list[str] = Field(default_factory=list)
