@@ -1,5 +1,5 @@
 # Reproducible pinned dependency lockfile for local Python 3.11 (.venv) development and testing.
-# Generated from verified D:\Assignment\.venv (Python 3.11.9, pip check clean) because uv is not installed on this host.
+# Generated from verified local .venv (Python 3.11.9, pip check clean) because uv is not installed on this host.
 # Local exact install:  .venv\Scripts\python.exe -m pip install -r requirements.lock
 # Google Colab sync uses requirements.txt (range-pinned, Colab Linux/GPU PyTorch compatible).
 

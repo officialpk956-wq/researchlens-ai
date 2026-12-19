@@ -90,7 +90,7 @@ Verified in `tests/test_phase7b_provider_and_eval.py` via real `create_openroute
 **Prioritise the 10-case E2E run with `nvidia/nemotron-3.5-super-vl:free` first** (saving to a separate file to preserve the earlier blocked run in `eval/results/end_to_end.json`) before spending any requests on further model comparison:
 
 ```bat
-cd /d D:\Assignment
+cd /d C:\path\to\ResearchLens
 set HF_HUB_OFFLINE=1
 set TRANSFORMERS_OFFLINE=1
 set AGNO_TELEMETRY=false

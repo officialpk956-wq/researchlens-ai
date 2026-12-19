@@ -129,7 +129,7 @@ Answer: Insufficient verified evidence in the authorized documents.
 
 ## 6. Real Evaluation Results & Failure Analysis
 
-### Retrieval Baseline (Local `BAAI/bge-small-en-v1.5`, 25 Queries)
+### Retrieval Baseline (Local `BAAI/bge-small-en-v1.5`, 25 Queries: 23 Answerable, 2 Unsupported)
 - `Recall@1 = 0.7391` | `Recall@4 = 0.9565` | `Hit@4 = 0.9565` | `MRR@4 = 0.8804` | `MultiDocCov@4 = 1.0000`
 - Known genuine miss preserved: `R13` (`MARGIN_M` identifier). See [docs/phase7a_retrieval.md](docs/phase7a_retrieval.md).
 

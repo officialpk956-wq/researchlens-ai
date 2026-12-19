@@ -1,6 +1,6 @@
 # Phase 1 Repository Audit — ResearchLens
 
-**Repository:** `D:\Assignment`  
+**Repository:** `<path-to-repository>`  
 **Audit Date:** 2026-12-19  
 **Baseline Checkpoint Commit:** `2c3f194` (`chore: checkpoint pre-phase1 baseline repository state`)  
 **Scope:** Complete inspection of all pre-existing source, test, evaluation, data, sync, and documentation files before Phase 1 foundation changes. No live LLM calls were executed and no credentials or secret values are included in this report.
@@ -125,7 +125,7 @@ Findings are classified as:
   - `colab_runner.py:39` reuses persistent `ROOT / "knowledge.duckdb"` across live Colab runs without clearing stale data when sample files change.
   - `sync_colab.py` manifest (lines 12–16) syncs a fixed whitelist of root files plus `src/*.py`, `eval/*.json|*.py`, and `data/sample_docs/*`; it is well-designed (base64 + SHA-256 + `--timeout 900` + key redaction) and must be preserved, while ensuring `requirements.txt` stays compatible with Colab's preinstalled Python/PyTorch stack.
 - **Impact:** Non-reproducible local environments; risk of breaking Colab's Python 3.14 `colab-cli` or Colab runtime dependencies if packages are installed globally or pinned incompatibly.
-- **Recommended Correction:** Configure isolated Python 3.11 `D:\Assignment\.venv`, add `pyproject.toml`, `.env.example`, updated `.gitignore`, and Colab-compatible `requirements.txt` in Phase 1 while leaving system Python 3.14 and `sync_colab.py` intact.
+- **Recommended Correction:** Configure isolated Python 3.11 `.venv`, add `pyproject.toml`, `.env.example`, updated `.gitignore`, and Colab-compatible `requirements.txt` in Phase 1 while leaving system Python 3.14 and `sync_colab.py` intact.
 - **Planned Phase:** Phase 1 (Task C) -> Phase 2 (Colab runner cleanup).
 
 ---
@@ -178,7 +178,7 @@ Following the initial Phase 1 audit and foundation implementation, a corrective 
 - Verified repository-wide compliance: `python -m ruff check .` passes with **0 errors** and `python -m ruff format --check .` passes with **29 files already formatted**.
 
 ### 3.2 Embedding & Core Dependency Verification
-- Verified live Python imports inside `D:\Assignment\.venv` (Python `3.11.9`) without downloading any Hugging Face model weights:
+- Verified live Python imports inside the local `.venv` (Python `3.11.9`) without downloading any Hugging Face model weights:
   - `torch==2.16.0+cpu`
   - `sentence_transformers==5.7.0`
   - `transformers==5.27.1`
@@ -191,7 +191,7 @@ Following the initial Phase 1 audit and foundation implementation, a corrective 
 
 ### 3.3 Reproducible Dependency Locking Strategy
 - `uv` is not installed on the host Windows environment, so `uv.lock` could not be generated without installing extra host tooling.
-- Generated `requirements.lock` (UTF-8 without BOM, 97 pinned transitive packages via `pip freeze`) from the verified `D:\Assignment\.venv` and validated it via `pip install --dry-run -r requirements.lock`.
+- Generated `requirements.lock` (UTF-8 without BOM, 97 pinned transitive packages via `pip freeze`) from the verified local `.venv` and validated it via `pip install --dry-run -r requirements.lock`.
 - `pyproject.toml` and `requirements.txt` share identical production version ranges (`agno[os,sqlite,openai]>=3.3,<4`, `duckdb>=1.3.2,<2`, `pydantic>=2.8,<3`, `pydantic-settings>=2.4,<3`, `pypdf>=5,<8`, `rich>=13.7,<15`, `sentence-transformers>=3,<6`). Google Colab (`sync_colab.py`) continues using `requirements.txt` so Colab's preinstalled Linux/CUDA PyTorch stack is preserved.
 
 ### 3.4 AgentOS `Duplicate Operation ID get_config` Warning Investigation
