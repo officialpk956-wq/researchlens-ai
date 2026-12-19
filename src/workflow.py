@@ -67,6 +67,13 @@ from src.evidence import (
     validate_extracted_facts,
     verify_answer_numerical_grounding,
 )
+from src.guardrails import (
+    GuardrailTracker,
+    build_execution_policy,
+    sanitize_output_text,
+    validate_pre_execution_provider_policy,
+    validate_pre_execution_query,
+)
 from src.observability import record_run_metrics
 from src.rag.embeddings import EmbeddingService
 from src.rag.store import Store
@@ -79,6 +86,7 @@ from src.schemas import (
     DocumentMetadata,
     EvidenceValidationResult,
     ExecutionMetrics,
+    ExecutionPolicy,
     ExtractedFact,
     FinalResponse,
     GeneralAnswerOutput,
@@ -99,6 +107,7 @@ from src.schemas import (
     ValidatedCitation,
 )
 from src.tools.calculator import evaluate_expression, make_calculator_tool
+from src.tools.dispatcher import ToolDispatcher, authorized_tools_for_route
 from src.tools.doc_lookup import lookup_documents
 from src.tools.search_documents import SearchDocumentsInput, search_documents
 
@@ -385,6 +394,9 @@ class RequestContext:
     provider_error: ProviderExecutionError | None = None
     active_provider: LLMProvider | None = None
     failed_providers: list[str] = field(default_factory=list)
+    policy: ExecutionPolicy = field(default_factory=ExecutionPolicy)
+    guardrails: GuardrailTracker = field(default_factory=GuardrailTracker)
+    deadline_expired: bool = False
 
     def record_agent(self, name: str) -> None:
         if name not in self.agents_used:
@@ -462,17 +474,25 @@ def build_workflow(
     runs_log_path: Path | None = None,
     inference_budget: InferenceBudget | None = None,
     provider_budgets: dict[str, InferenceBudget] | None = None,
+    execution_policy: ExecutionPolicy | None = None,
 ) -> Workflow:
     """Build the authoritative native Agno Workflow for ResearchLens AI."""
     cfg = settings or store.settings or get_settings()
     provider_order = cfg.effective_fallback_order()
+    effective_policy = execution_policy or build_execution_policy(
+        cfg,
+        max_transient_retries=max_transient_retries,
+    )
+    dispatcher = ToolDispatcher(store, embedding_service)
 
     def _ctx(step_input: StepInput) -> RequestContext:
-        return _get_ctx(
+        ctx_obj = _get_ctx(
             step_input,
             default_allowed_document_ids=default_allowed_document_ids,
-            timeout_seconds=float(cfg.request_timeout),
+            timeout_seconds=float(effective_policy.overall_timeout_seconds),
         )
+        ctx_obj.policy = effective_policy
+        return ctx_obj
 
     def _run_step_with_provider(
         ctx: RequestContext,
@@ -481,11 +501,23 @@ def build_workflow(
         schema: type[Any],
     ) -> tuple[Any, Any]:
         """Execute an Agno agent with availability-only provider fallback and loop prevention."""
+        ctx.guardrails.mark("during:timeout_and_budget_enforcement")
+        if time.monotonic() >= ctx.deadline_monotonic:
+            ctx.deadline_expired = True
+            ctx.guardrails.reject("DEADLINE_EXCEEDED")
+            err = ProviderExecutionError(
+                "timeout",
+                "Overall request deadline expired before model execution.",
+            )
+            ctx.tracker.provider_error_category = err.category
+            raise err
         if model_factory is not None and provider_model_factory is None:
             tracked = instrument_model_for_tracking(
                 model_factory(),
                 ctx.tracker,
                 budget=inference_budget,
+                deadline_monotonic=ctx.deadline_monotonic,
+                max_llm_calls=ctx.policy.maximum_llm_calls,
             )
             agent = build_agent(tracked)
             resolved_prompt = prompt(tracked) if callable(prompt) else prompt
@@ -494,8 +526,8 @@ def build_workflow(
                 resolved_prompt,
                 schema,
                 ctx.tracker,
-                max_repair_attempts=cfg.max_output_repair_attempts,
-                max_transient_retries=max_transient_retries,
+                max_repair_attempts=ctx.policy.maximum_repairs,
+                max_transient_retries=ctx.policy.maximum_transient_retries,
                 deadline_monotonic=ctx.deadline_monotonic,
                 sleep_fn=sleep_fn,
                 provider=ctx.tracker.provider or None,
@@ -532,6 +564,8 @@ def build_workflow(
                     ctx.tracker,
                     budget=prov_budget,
                     provider=prov,
+                    deadline_monotonic=ctx.deadline_monotonic,
+                    max_llm_calls=ctx.policy.maximum_llm_calls,
                 )
                 agent = build_agent(tracked)
                 resolved_prompt = prompt(tracked) if callable(prompt) else prompt
@@ -540,8 +574,8 @@ def build_workflow(
                     resolved_prompt,
                     schema,
                     ctx.tracker,
-                    max_repair_attempts=cfg.max_output_repair_attempts,
-                    max_transient_retries=max_transient_retries,
+                    max_repair_attempts=ctx.policy.maximum_repairs,
+                    max_transient_retries=ctx.policy.maximum_transient_retries,
                     deadline_monotonic=ctx.deadline_monotonic,
                     sleep_fn=sleep_fn,
                     provider=prov,
@@ -575,6 +609,7 @@ def build_workflow(
                         }
                     )
                     ctx.tracker.provider_fallback_used = True
+                    ctx.guardrails.mark("during:availability_only_provider_fallback")
                     ctx.tracker.provider_error_category = None
                     ctx.active_provider = next_prov
                     continue
@@ -741,12 +776,43 @@ def build_workflow(
             filenames: list[str] | None = None,
             top_k: int | None = None,
         ) -> dict[str, Any]:
+            ctx.guardrails.mark("during:bounded_retrieval")
+            ctx.guardrails.mark("during:tool_authorization_and_validation")
+            route_now = ctx.routing_decision.route if ctx.routing_decision else QueryRoute.DOCUMENT
+            _, auth_err_code, auth_err_msg = dispatcher.authorize(
+                tool_name="search_documents",
+                agent_name="ResearchAgent",
+                route=route_now,
+                tool_calls_used=len(ctx.tool_records),
+                policy=ctx.policy,
+                deadline_monotonic=ctx.deadline_monotonic,
+            )
+            if auth_err_code is not None:
+                ctx.guardrails.reject(auth_err_code)
+                if auth_err_code == "DEADLINE_EXCEEDED":
+                    ctx.deadline_expired = True
+                ctx.record_tool(
+                    ToolExecutionRecord(
+                        tool_name="search_documents",
+                        success=False,
+                        latency_ms=0.0,
+                        summary=auth_err_msg or f"Rejected ({auth_err_code})",
+                        error_code=auth_err_code,
+                    )
+                )
+                return {
+                    "status": "error",
+                    "selected_chunks": [],
+                    "warnings": [auth_err_msg or auth_err_code],
+                }
+
             cleaned_q = query.strip()
-            if ctx.retrieval_attempts >= cfg.max_retrieval_attempts:
+            if ctx.retrieval_attempts >= ctx.policy.maximum_retrieval_attempts:
                 err_msg = (
-                    f"Retrieval attempt limit ({cfg.max_retrieval_attempts}) reached; "
+                    f"Retrieval attempt limit ({ctx.policy.maximum_retrieval_attempts}) reached; "
                     "no further searches permitted."
                 )
+                ctx.guardrails.reject("RETRIEVAL_LIMIT_EXCEEDED")
                 ctx.record_tool(
                     ToolExecutionRecord(
                         tool_name="search_documents",
@@ -946,6 +1012,26 @@ def build_workflow(
             fallback_used = True
             ctx.tracker.deterministic_fallback_used = True
             _execute_bounded_search(ctx.query)
+            if ctx.deadline_expired:
+                timeout_err = ProviderExecutionError(
+                    "timeout",
+                    "Overall request deadline expired before retrieval could execute.",
+                )
+                ctx.provider_error = timeout_err
+                ctx.tracker.provider_error_category = timeout_err.category
+                ctx.final_status = "error"
+                ctx.final_answer_body = (
+                    f"Retrieval timed out ({timeout_err.category}): {timeout_err.safe_message}"
+                )
+                _preserve_timeout_evidence()
+                ctx.research_diagnostics = _build_diag(
+                    cand_out=None, val=None, abstention_branch="provider_error"
+                )
+                return StepOutput(
+                    content=ctx.final_answer_body,
+                    success=False,
+                    error=timeout_err.safe_message,
+                )
             if ctx.latest_retrieval is not None and ctx.latest_retrieval.selected_chunks:
                 retrieved_for_synthesis = ctx.latest_retrieval
                 try:
@@ -1474,9 +1560,29 @@ def build_workflow(
             else:
                 retrieval_path = "none"
 
+            ctx.guardrails.mark("post:pydantic_output_validation")
+            if ctx.rag_used:
+                ctx.guardrails.mark("post:citation_and_verbatim_quote_validation")
+                ctx.guardrails.mark("post:mandatory_evidence_section")
+            if ctx.grounded_calculation is not None:
+                ctx.guardrails.mark("post:grounded_calculation_provenance")
+                ctx.guardrails.mark("post:semantic_comparison_direction")
+            if ctx.final_status in ("insufficient_evidence", "clarification_needed"):
+                ctx.guardrails.mark("post:evidence_aware_abstention")
+            if ctx.provider_error is not None and ctx.provider_error.category == "timeout":
+                ctx.deadline_expired = True
+
+            safe_answer_body = sanitize_output_text(
+                ctx.final_answer_body or "Unable to produce a response.",
+                ctx.guardrails,
+            )
+
             metrics = ExecutionMetrics(
                 run_id=ctx.run_id,
                 route=route.value,
+                detected_purpose=(
+                    ctx.routing_decision.purpose if ctx.routing_decision is not None else ""
+                ),
                 steps_executed=list(ctx.steps_executed),
                 llm_call_count=ctx.tracker.llm_call_count,
                 retrieval_count=ctx.retrieval_attempts,
@@ -1497,7 +1603,23 @@ def build_workflow(
                 ],
                 provider_http_calls=dict(ctx.tracker.provider_http_calls),
                 provider_error_category=ctx.tracker.provider_error_category,
+                execution_policy=ctx.policy,
+                budget_used={
+                    "llm_calls": ctx.tracker.llm_call_count,
+                    "retrieval_attempts": ctx.retrieval_attempts,
+                    "tool_calls": len(ctx.tool_records),
+                    "repairs": ctx.tracker.repair_count,
+                    "transient_retries": ctx.tracker.provider_retry_count,
+                },
+                deadline_status=(
+                    "timeout"
+                    if (ctx.deadline_expired or ctx.tracker.provider_error_category == "timeout")
+                    else "ok"
+                ),
+                authorized_tools=authorized_tools_for_route(route),
                 tool_records=list(ctx.tool_records),
+                guardrails_executed=list(ctx.guardrails.executed),
+                guardrail_rejection_codes=list(ctx.guardrails.rejection_codes),
                 research_diagnostics=ctx.research_diagnostics,
             )
 
@@ -1507,7 +1629,7 @@ def build_workflow(
                 route=route,
                 agent=agent_label,
                 agents_used=agents_used,
-                answer_body=ctx.final_answer_body or "Unable to produce a response.",
+                answer_body=safe_answer_body,
                 tools_used=list(ctx.tools_used),
                 execution_metrics=metrics,
                 rag_used=ctx.rag_used,
@@ -1545,16 +1667,39 @@ def build_workflow(
             fresh = _create_server_request_context(
                 step_input,
                 default_allowed_document_ids=default_allowed_document_ids,
-                timeout_seconds=float(cfg.request_timeout),
+                timeout_seconds=float(effective_policy.overall_timeout_seconds),
             )
+            fresh.policy = effective_policy
             _ACTIVE_REQUEST_CTX.set(fresh)
             ctx = fresh
         else:
+            existing.policy = effective_policy
             ctx = existing
+
+        # Layer 4 pre-execution guardrails
+        _, q_err = validate_pre_execution_query(ctx.query, ctx.guardrails)
+        if q_err is not None:
+            ctx.routing_decision = RoutingDecision(
+                route=QueryRoute.CLARIFICATION,
+                requires_retrieval=False,
+                required_tools=[],
+                document_scope=None,
+                routing_reason=q_err,
+            )
+            ctx.final_status = "clarification_needed"
+            ctx.clarification_message = q_err
+            ctx.final_answer_body = q_err
+            return clarification_step
+
+        validate_pre_execution_provider_policy(cfg, ctx.guardrails)
+        ctx.guardrails.mark("pre:document_scope_authorization")
+        ctx.guardrails.mark("pre:prompt_injection_isolation")
 
         # 1. Deterministic fast paths (0 LLM calls, 0 retrieval calls)
         fast = detect_fast_path(ctx.query)
         if fast is not None:
+            ctx.guardrails.mark("pre:route_tool_permission_validation")
+            ctx.guardrails.mark("during:restricted_ast_calculator")
             kind, arg = fast
             ctx.fast_path_kind = kind
             ctx.fast_path_arg = arg
@@ -1604,10 +1749,12 @@ def build_workflow(
             return clarification_step
 
         ctx.routing_decision = decision
+        ctx.guardrails.mark("pre:route_tool_permission_validation")
 
         # 2b. General deterministic clarification guard for underspecified comparisons/calculations
         is_ambig, ambig_msg = is_underspecified_comparison_or_calculation(ctx.query, decision)
         if is_ambig:
+            ctx.guardrails.reject("UNDERSPECIFIED_COMPARISON")
             ctx.routing_decision = RoutingDecision(
                 route=QueryRoute.CLARIFICATION,
                 requires_retrieval=False,
@@ -1714,7 +1861,7 @@ def run_query(
             list(allowed_document_ids) if allowed_document_ids is not None else None
         ),
         started_monotonic=now,
-        deadline_monotonic=now_mono + max(0.1, timeout_s),
+        deadline_monotonic=now_mono + max(0.0, timeout_s),
         session_id=eff_session_id,
         managed_by_caller=True,
     )

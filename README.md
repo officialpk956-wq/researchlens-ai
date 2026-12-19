@@ -46,6 +46,26 @@ flowchart TD
     GENH --> FIN
 ```
 
+### Four-Layer Execution Model
+
+```mermaid
+flowchart LR
+    L1["1. Intent & Purpose\n(Agno Router + Coordinator)"] --> L2["2. Timeout & Budgets\n(ExecutionPolicy + Deadline)"]
+    L2 --> L3["3. Authorized Tool Backend\n(ToolDispatcher + Pydantic)"]
+    L3 --> L4["4. Deterministic Guardrails\n(Pre / During / Post)"]
+```
+
+| Layer | Production Files | Regression Tests |
+|---|---|---|
+| **1. Intent & Purpose** | [src/workflow.py](src/workflow.py), [src/agents/coordinator.py](src/agents/coordinator.py), [src/schemas.py](src/schemas.py) | [tests/test_workflow_routing.py](tests/test_workflow_routing.py), [tests/test_four_layer_architecture.py](tests/test_four_layer_architecture.py) |
+| **2. Timeout & Limits** | [src/schemas.py](src/schemas.py), [src/guardrails.py](src/guardrails.py), [src/agents/provider.py](src/agents/provider.py), [src/workflow.py](src/workflow.py) | [tests/test_provider_layer.py](tests/test_provider_layer.py), [tests/test_four_layer_architecture.py](tests/test_four_layer_architecture.py) |
+| **3. Authorized Tools** | [src/tools/dispatcher.py](src/tools/dispatcher.py), [src/tools/calculator.py](src/tools/calculator.py), [src/tools/doc_lookup.py](src/tools/doc_lookup.py), [src/tools/search_documents.py](src/tools/search_documents.py) | [tests/test_four_layer_architecture.py](tests/test_four_layer_architecture.py), [tests/test_calculator.py](tests/test_calculator.py), [tests/test_search_tool.py](tests/test_search_tool.py) |
+| **4. Guardrails** | [src/guardrails.py](src/guardrails.py), [src/evidence.py](src/evidence.py), [src/calculations.py](src/calculations.py) | [tests/test_evidence.py](tests/test_evidence.py), [tests/test_calculation_directionality.py](tests/test_calculation_directionality.py), [tests/test_four_layer_architecture.py](tests/test_four_layer_architecture.py) |
+
+- **Deterministic guardrails vs. LLM verifier agent:** Deterministic Python checks enforce verbatim quotes, metric/unit/split compatibility, semantic direction, and secret redaction at zero extra token cost; trade-off is narrower coverage of free-form prose nuances than a second LLM.
+- **Centralized tool authorization vs. trusting model tool calls:** `ToolDispatcher` validates registration, agent/route permissions, document scope, Pydantic arguments, budget, and deadline before any backend call, preventing unauthorized or malformed calls; trade-off is maintaining an explicit permission matrix when adding tools.
+- **One monotonic request deadline vs. independent per-step timeouts:** A single request deadline bounds total end-to-end latency across routing, retrieval, retries, and synthesis (preserving already-retrieved evidence on synthesis timeout); trade-off is that slow early steps leave less time for later steps.
+
 ---
 
 ## 3. Requirements Traceability

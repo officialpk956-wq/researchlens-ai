@@ -62,16 +62,37 @@ class QueryRoute(StrEnum):
     CLARIFICATION = "clarification"
 
 
+_DEFAULT_ROUTE_PURPOSES: dict[QueryRoute, str] = {
+    QueryRoute.GENERAL: "answer_general_knowledge",
+    QueryRoute.DOCUMENT: "answer_from_authorized_documents",
+    QueryRoute.CALCULATION: "evaluate_deterministic_calculation",
+    QueryRoute.DOCUMENT_LOOKUP: "inspect_document_inventory_metadata",
+    QueryRoute.HYBRID: "retrieve_evidence_and_compute_grounded_metric",
+    QueryRoute.CLARIFICATION: "request_user_clarification",
+}
+
+_ROUTE_ALLOWED_TOOLS: dict[QueryRoute, frozenset[str]] = {
+    QueryRoute.GENERAL: frozenset(),
+    QueryRoute.DOCUMENT: frozenset({"search_documents"}),
+    QueryRoute.CALCULATION: frozenset({"calculator"}),
+    QueryRoute.DOCUMENT_LOOKUP: frozenset({"doc_lookup"}),
+    QueryRoute.HYBRID: frozenset({"search_documents", "calculator"}),
+    QueryRoute.CLARIFICATION: frozenset(),
+}
+
+
 class RoutingDecision(BaseModel):
     """Structured routing output produced by the Coordinator or deterministic fast paths."""
 
     model_config = ConfigDict(extra="forbid")
 
     route: QueryRoute
+    purpose: str = Field(default="", max_length=200)
     requires_retrieval: bool
     required_tools: list[ToolName] = Field(default_factory=list)
     document_scope: list[str] | None = None
     routing_reason: str = Field(min_length=1, max_length=500)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0, allow_inf_nan=False)
 
     @field_validator("required_tools")
     @classmethod
@@ -124,6 +145,18 @@ class RoutingDecision(BaseModel):
 
         if self.route == QueryRoute.CLARIFICATION and tools:
             raise ValueError("route='clarification' must not require any tools")
+
+        allowed = _ROUTE_ALLOWED_TOOLS[self.route]
+        disallowed = tools - allowed
+        if disallowed:
+            raise ValueError(
+                f"route={self.route.value!r} does not permit tool(s): {sorted(disallowed)}"
+            )
+
+        if not self.purpose.strip():
+            self.purpose = _DEFAULT_ROUTE_PURPOSES[self.route]
+        else:
+            self.purpose = self.purpose.strip()
 
         return self
 
@@ -461,6 +494,20 @@ class ProviderFallbackEvent(BaseModel):
     final_model: str = Field(min_length=1)
 
 
+class ExecutionPolicy(BaseModel):
+    """Request-scoped timeout and execution-budget limits (Layer 2)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    overall_timeout_seconds: float = Field(default=60.0, gt=0.0, allow_inf_nan=False)
+    provider_timeout_seconds: float = Field(default=60.0, gt=0.0, allow_inf_nan=False)
+    maximum_llm_calls: int = Field(default=8, gt=0)
+    maximum_retrieval_attempts: int = Field(default=2, gt=0)
+    maximum_tool_calls: int = Field(default=6, gt=0)
+    maximum_repairs: int = Field(default=1, ge=0)
+    maximum_transient_retries: int = Field(default=2, ge=0)
+
+
 class ExecutionMetrics(BaseModel):
     """Operational telemetry collected for each query execution."""
 
@@ -468,6 +515,7 @@ class ExecutionMetrics(BaseModel):
 
     run_id: str = Field(min_length=1)
     route: str | None = None
+    detected_purpose: str = ""
     steps_executed: list[str] = Field(default_factory=list)
     llm_call_count: int = Field(default=0, ge=0)
     retrieval_count: int = Field(default=0, ge=0)
@@ -486,7 +534,13 @@ class ExecutionMetrics(BaseModel):
     fallback_events: list[ProviderFallbackEvent] = Field(default_factory=list)
     provider_http_calls: dict[str, int] = Field(default_factory=dict)
     provider_error_category: str | None = None
+    execution_policy: ExecutionPolicy | None = None
+    budget_used: dict[str, int] = Field(default_factory=dict)
+    deadline_status: Literal["ok", "timeout"] = "ok"
+    authorized_tools: list[str] = Field(default_factory=list)
     tool_records: list[ToolExecutionRecord] = Field(default_factory=list)
+    guardrails_executed: list[str] = Field(default_factory=list)
+    guardrail_rejection_codes: list[str] = Field(default_factory=list)
     research_diagnostics: ResearchDiagnostics | None = None
 
 

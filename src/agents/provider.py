@@ -452,6 +452,8 @@ def instrument_model_for_tracking(
     *,
     budget: InferenceBudget | None = None,
     provider: str | None = None,
+    deadline_monotonic: float | None = None,
+    max_llm_calls: int | None = None,
 ) -> Model:
     """Attach a per-request invoke wrapper onto ``model`` to count every actual LLM call."""
     provider_name = _infer_provider_name(model, provider)
@@ -461,9 +463,24 @@ def instrument_model_for_tracking(
     if model_id_val:
         tracker.requested_model = model_id_val
 
-    original_invoke = model.invoke
+    original_invoke = getattr(model, "_researchlens_raw_invoke", None) or model.invoke
+    model._researchlens_raw_invoke = original_invoke  # type: ignore[attr-defined]
 
     def tracked_invoke(*args: Any, **kwargs: Any) -> ModelResponse:
+        if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+            err = ProviderExecutionError(
+                "timeout",
+                "Overall request deadline expired before model invocation.",
+            )
+            tracker.provider_error_category = err.category
+            raise err
+        if max_llm_calls is not None and tracker.llm_call_count >= max_llm_calls:
+            err = ProviderExecutionError(
+                "budget_exhausted",
+                f"Request LLM call budget ({max_llm_calls}) exhausted.",
+            )
+            tracker.provider_error_category = err.category
+            raise err
         if budget is not None:
             budget.consume(1)
         tracker.llm_call_count += 1
