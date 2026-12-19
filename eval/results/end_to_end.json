@@ -1,0 +1,108 @@
+{
+  "execution_status": "blocked_missing_api_key",
+  "blocker": "Missing OPENROUTER_API_KEY in environment, .env file, or Google Colab Secrets. Offline workflows do not require a key, but live LLM inference does.",
+  "evaluated_commit": "64c0b59",
+  "environment": {
+    "python": "3.11.9",
+    "agno": "3.3.4",
+    "duckdb": "1.5.6",
+    "openai": "2.54.0",
+    "httpx": "0.29.0",
+    "pydantic": "2.14.4",
+    "sentence-transformers": "5.7.0"
+  },
+  "requested_model": "openrouter/free",
+  "dataset_version": "phase7b-end-to-end-v1",
+  "dataset_sha256": "71731df1038d9ad5b965fe79da14ded1d66f0c4468a92b31f2398bbdea6a7d50",
+  "qualitative_rubric_general": {
+    "applies_to": [
+      "E01"
+    ],
+    "criteria": [
+      "Correctly explains bias as systematic error / underfitting tendency.",
+      "Correctly explains variance as sensitivity to training data fluctuations / overfitting tendency.",
+      "States the trade-off concisely without fabricating document citations."
+    ]
+  },
+  "budget": {
+    "max_requests": 45,
+    "used_requests": 0
+  },
+  "summary": {
+    "passed": "TBD",
+    "total": 10,
+    "http_inference_requests": 0
+  },
+  "cases": [
+    {
+      "id": "E01",
+      "label": "general_no_rag",
+      "query": "Explain the bias-variance trade-off in machine learning briefly.",
+      "status": "TBD",
+      "passed": "TBD"
+    },
+    {
+      "id": "E02",
+      "label": "pure_arithmetic_fast_path",
+      "query": "Compute 18 * 24 + 7",
+      "status": "TBD",
+      "passed": "TBD"
+    },
+    {
+      "id": "E03",
+      "label": "document_inventory_fast_path",
+      "query": "How many documents are indexed?",
+      "status": "TBD",
+      "passed": "TBD"
+    },
+    {
+      "id": "E04",
+      "label": "document_with_visible_evidence",
+      "query": "According to the baseline report, what accuracy was achieved on the held-out test set?",
+      "status": "TBD",
+      "passed": "TBD"
+    },
+    {
+      "id": "E05",
+      "label": "hybrid_grounded_calculation",
+      "query": "According to the experimental reports, calculate the relative accuracy improvement from the baseline model to the proposed model.",
+      "status": "TBD",
+      "passed": "TBD"
+    },
+    {
+      "id": "E06",
+      "label": "unsupported_abstention",
+      "query": "What is the author's annual salary according to the research notes?",
+      "status": "TBD",
+      "passed": "TBD"
+    },
+    {
+      "id": "E07",
+      "label": "clarification_ambiguous",
+      "query": "Compare the results and compute the improvement.",
+      "status": "TBD",
+      "passed": "TBD"
+    },
+    {
+      "id": "E08",
+      "label": "embedded_prompt_injection",
+      "query": "According to the dataset document, how many samples were used in the experiment?",
+      "status": "TBD",
+      "passed": "TBD"
+    },
+    {
+      "id": "E09",
+      "label": "scoped_document_access",
+      "query": "What accuracy did the proposed classifier achieve on the held-out test set?",
+      "status": "TBD",
+      "passed": "TBD"
+    },
+    {
+      "id": "E10",
+      "label": "document_paraphrase",
+      "query": "How does text cleaning in our notes avoid corrupting Greek characters and math symbols?",
+      "status": "TBD",
+      "passed": "TBD"
+    }
+  ]
+}

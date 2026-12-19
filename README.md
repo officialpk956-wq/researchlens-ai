@@ -11,6 +11,20 @@ with 350-token chunks and 50-token overlap**. See
 for the evidence, limitations, and local reproduction commands. Existing reports
 in `eval/results/` are preserved; use a fresh output directory for a rerun.
 
+### Phase 7B Free-Model Selection Status
+
+See [Phase 7B live evaluation report](docs/phase7b_live_evaluation.md) for datasets, hard `InferenceBudget` limits, mock HTTP failure verification, and browser verification status. Live runs require `OPENROUTER_API_KEY` set privately in the environment or `.env`:
+
+| Candidate Model | Kind | Catalogue Tools | Catalogue Structured Outputs | Live Routing | Live Tool Success | Live Median ms |
+|---|---|---|---|---:|---:|---:|
+| `nvidia/nemotron-3.5-super-vl:free` | Explicit `:free` | Yes | Yes | TBD | TBD | TBD |
+| `z-ai/glm-5.3:free` | Explicit `:free` | Yes | Yes | TBD | TBD | TBD |
+| `google/gemma-4-31b-it:free` | Explicit `:free` | Yes | `response_format` | TBD | TBD | TBD |
+| `openrouter/free` | Dynamic router | Yes | Yes | TBD | TBD | TBD |
+
+    .venv\Scripts\python.exe -m eval.model_selection_eval --local-files-only --output eval\results\model_selection.json
+    .venv\Scripts\python.exe -m eval.end_to_end_eval --model <SELECTED_FREE_MODEL> --local-files-only --output eval\results\end_to_end.json
+
 Use Python 3.11+, authenticated google-colab-cli and a Colab session named agno-rag. Rotate any exposed credential. Put OPENROUTER_API_KEY in the remote environment or Colab Secrets with notebook access enabled. Never put it in a file being synced. The default model is openrouter/free. Live questions and retrieved sentences go to OpenRouter. Use only non-sensitive documents.
 
     cd /d D:\Assignment
