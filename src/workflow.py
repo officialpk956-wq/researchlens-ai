@@ -1352,6 +1352,7 @@ def build_workflow(
                 prev.retrieval_result,
                 store,
                 allowed_document_ids=prev.allowed_document_ids,
+                query=ctx.query,
             )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             ctx.calculator_call_count += 1

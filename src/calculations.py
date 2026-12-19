@@ -16,9 +16,11 @@ Design invariants:
 
 from __future__ import annotations
 
+import re
 from decimal import Decimal, InvalidOperation
 
 from src.evidence import (
+    _recover_trusted_clauses,
     extract_measurement_context,
     normalize_unit,
     resolve_primary_metric_identity,
@@ -111,10 +113,198 @@ def _match_and_verify_operand_citation(
     )
 
 
+_COMPARISON_ROLE_PAIRS: tuple[tuple[str, str], ...] = (
+    ("baseline", "proposed"),
+    ("before", "after"),
+    ("old", "new"),
+    ("control", "treatment"),
+)
+
+_ROLE_ALIASES: dict[str, str] = {
+    "baseline": "baseline",
+    "base": "baseline",
+    "proposed": "proposed",
+    "candidate": "proposed",
+    "before": "before",
+    "prior": "before",
+    "initial": "before",
+    "original": "before",
+    "after": "after",
+    "post": "after",
+    "updated": "after",
+    "revised": "after",
+    "old": "old",
+    "previous": "old",
+    "legacy": "old",
+    "new": "new",
+    "current": "new",
+    "control": "control",
+    "treatment": "treatment",
+    "variant": "treatment",
+}
+
+_ROLE_PAIR_BY_ROLE: dict[str, tuple[str, str]] = {}
+for _ref, _cmp in _COMPARISON_ROLE_PAIRS:
+    _ROLE_PAIR_BY_ROLE[_ref] = (_ref, _cmp)
+    _ROLE_PAIR_BY_ROLE[_cmp] = (_ref, _cmp)
+
+_ROLE_TOKEN_RE = re.compile(
+    r"\b(" + "|".join(sorted(_ROLE_ALIASES.keys(), key=len, reverse=True)) + r")\b",
+    re.IGNORECASE,
+)
+_FROM_TO_RE = re.compile(r"\bfrom\s+(.+?)\s+to\s+(.+?)(?:[.,;?!]|$)", re.IGNORECASE)
+_OVER_VS_RE = re.compile(
+    r"\b([a-z0-9_\s-]{1,40}?)\s+(?:over|compared\s+to|relative\s+to)\s+"
+    r"([a-z0-9_\s-]{1,40}?)(?:[.,;?!]|$)",
+    re.IGNORECASE,
+)
+
+
+def _extract_roles_from_text(text: str) -> set[str]:
+    cleaned = re.sub(r"[_-]+", " ", text or "")
+    return {_ROLE_ALIASES[m.group(1).lower()] for m in _ROLE_TOKEN_RE.finditer(cleaned)}
+
+
+def _resolve_operand_role(
+    fact: ExtractedFact,
+    citation: ValidatedCitation,
+) -> tuple[str | None, str | None]:
+    """Resolve an operand's canonical comparison role and detect name/clause contradictions."""
+    name_roles = _extract_roles_from_text(fact.name)
+    occurrences = _recover_trusted_clauses(citation.full_text, fact.quote or citation.quote)
+    clause = " ".join(occurrences[0]) if len(occurrences) == 1 else (fact.quote or citation.quote)
+    clause_roles = _extract_roles_from_text(clause)
+    if not clause_roles:
+        clause_roles = _extract_roles_from_text(citation.filename.rsplit(".", 1)[0])
+
+    # Detect explicit contradiction between fact.name and the trusted source clause
+    if len(name_roles) == 1 and len(clause_roles) == 1:
+        nr = next(iter(name_roles))
+        cr = next(iter(clause_roles))
+        if nr != cr and _ROLE_PAIR_BY_ROLE.get(nr) == _ROLE_PAIR_BY_ROLE.get(cr):
+            return (
+                None,
+                f"Operand '{fact.name}' claims role '{nr}', contradicting trusted source "
+                f"clause role '{cr}' in {citation.filename}.",
+            )
+
+    combined = name_roles or clause_roles
+    if len(combined) == 1:
+        return next(iter(combined)), None
+    return None, None
+
+
+def _extract_query_direction(query: str) -> tuple[str, str] | None:
+    """Extract explicit ``(reference_role, comparison_role)`` from a directional user query."""
+    m_from = _FROM_TO_RE.search(query)
+    if m_from:
+        ref_roles = _extract_roles_from_text(m_from.group(1))
+        cmp_roles = _extract_roles_from_text(m_from.group(2))
+        if len(ref_roles) == 1 and len(cmp_roles) == 1:
+            r, c = next(iter(ref_roles)), next(iter(cmp_roles))
+            if r != c and _ROLE_PAIR_BY_ROLE.get(r) == _ROLE_PAIR_BY_ROLE.get(c):
+                return (r, c)
+
+    m_over = _OVER_VS_RE.search(query)
+    if m_over:
+        cmp_roles = _extract_roles_from_text(m_over.group(1))
+        ref_roles = _extract_roles_from_text(m_over.group(2))
+        if len(ref_roles) == 1 and len(cmp_roles) == 1:
+            r, c = next(iter(ref_roles)), next(iter(cmp_roles))
+            if r != c and _ROLE_PAIR_BY_ROLE.get(r) == _ROLE_PAIR_BY_ROLE.get(c):
+                return (r, c)
+
+    return None
+
+
+def _resolve_comparison_direction(
+    *,
+    operation: str,
+    query: str | None,
+    fact_a: ExtractedFact,
+    cit_a: ValidatedCitation,
+    fact_b: ExtractedFact,
+    cit_b: ValidatedCitation,
+) -> tuple[
+    tuple[ExtractedFact, ValidatedCitation],
+    tuple[ExtractedFact, ValidatedCitation],
+    str | None,
+    str | None,
+]:
+    """Deterministically validate and normalize operand direction for comparison operations.
+
+    Returns ``((ref_fact, ref_cit), (cmp_fact, cmp_cit), error_code, error_message)``.
+    Never infers semantic direction from retrieval order, citation order, or model plan position.
+    """
+    if operation not in ("relative_percentage_change", "absolute_difference", "ratio"):
+        return (fact_a, cit_a), (fact_b, cit_b), None, None
+
+    role_a, err_a = _resolve_operand_role(fact_a, cit_a)
+    if err_a is not None:
+        return (fact_a, cit_a), (fact_b, cit_b), "CONTRADICTORY_OPERAND_ROLE", err_a
+
+    role_b, err_b = _resolve_operand_role(fact_b, cit_b)
+    if err_b is not None:
+        return (fact_a, cit_a), (fact_b, cit_b), "CONTRADICTORY_OPERAND_ROLE", err_b
+
+    # Reject duplicate identical comparison roles (e.g., two baseline or two proposed operands)
+    if role_a is not None and role_a == role_b:
+        return (
+            (fact_a, cit_a),
+            (fact_b, cit_b),
+            "AMBIGUOUS_COMPARISON_DIRECTION",
+            f"Both operands share the same comparison role '{role_a}' "
+            f"('{fact_a.name}' and '{fact_b.name}'); cannot determine reference vs comparison.",
+        )
+
+    explicit_dir = _extract_query_direction(query) if query else None
+    if explicit_dir is not None:
+        want_ref, want_cmp = explicit_dir
+        if role_a == want_ref and role_b == want_cmp:
+            return (fact_a, cit_a), (fact_b, cit_b), None, None
+        if role_a == want_cmp and role_b == want_ref:
+            return (fact_b, cit_b), (fact_a, cit_a), None, None
+        return (
+            (fact_a, cit_a),
+            (fact_b, cit_b),
+            "AMBIGUOUS_COMPARISON_DIRECTION",
+            f"Query specifies direction '{want_ref}' -> '{want_cmp}', but operand roles "
+            f"could not be unambiguously matched ({role_a!r}, {role_b!r}).",
+        )
+
+    # No explicit 'from X to Y' in query: if both operands are opposite members of a
+    # recognized canonical pair, normalize to canonical reference -> comparison order.
+    if (
+        role_a is not None
+        and role_b is not None
+        and _ROLE_PAIR_BY_ROLE.get(role_a) == _ROLE_PAIR_BY_ROLE.get(role_b)
+    ):
+        canon_ref, canon_cmp = _ROLE_PAIR_BY_ROLE[role_a]
+        if role_a == canon_ref and role_b == canon_cmp:
+            return (fact_a, cit_a), (fact_b, cit_b), None, None
+        if role_a == canon_cmp and role_b == canon_ref:
+            return (fact_b, cit_b), (fact_a, cit_a), None, None
+
+    # When a query asks for a directional relative change/improvement without identifiable
+    # semantic roles on the operands, abstain instead of guessing from list order.
+    if query is not None and operation == "relative_percentage_change":
+        return (
+            (fact_a, cit_a),
+            (fact_b, cit_b),
+            "AMBIGUOUS_COMPARISON_DIRECTION",
+            "Cannot determine which operand is the reference (denominator) and which is the "
+            "comparison value without explicit comparison roles.",
+        )
+
+    return (fact_a, cit_a), (fact_b, cit_b), None, None
+
+
 def execute_grounded_calculation(
     plan: CalculationPlan,
     facts: list[ExtractedFact],
     citations: list[ValidatedCitation],
+    *,
+    query: str | None = None,
 ) -> GroundedCalculationResult:
     """Execute an approved calculation plan strictly over citation-verified numerical facts."""
     name_a, name_b = plan.operand_names
@@ -331,6 +521,40 @@ def execute_grounded_calculation(
             error_message=f"Unit mismatch: {unit_a!r} vs {unit_b!r}.",
         )
 
+    # 6.5. Deterministic semantic comparison-direction validation (never trust LLM operand order).
+    (fact_a, cit_a), (fact_b, cit_b), dir_err_code, dir_err_msg = _resolve_comparison_direction(
+        operation=plan.operation,
+        query=query,
+        fact_a=fact_a,
+        cit_a=cit_a,
+        fact_b=fact_b,
+        cit_b=cit_b,
+    )
+    if dir_err_code is not None:
+        return GroundedCalculationResult(
+            status=(
+                "invalid_evidence"
+                if dir_err_code == "CONTRADICTORY_OPERAND_ROLE"
+                else "insufficient_evidence"
+            ),
+            operation=plan.operation,
+            operands=[fact_a, fact_b],
+            citations=used_citations,
+            explanation=dir_err_msg or "Comparison direction could not be verified.",
+            error_code=dir_err_code,
+            error_message=dir_err_msg or "Comparison direction rejected.",
+        )
+
+    # Re-bind names, numeric values, and citation ordering after any deterministic normalization.
+    name_a, name_b = fact_a.name, fact_b.name
+    val_a = _fact_decimal(fact_a)
+    val_b = _fact_decimal(fact_b)
+    assert val_a is not None and val_b is not None
+    used_citations = _deduplicate_citations([cit_a, cit_b])
+    used_citations = [
+        c.model_copy(update={"label": f"[C{idx}]"}) for idx, c in enumerate(used_citations, start=1)
+    ]
+
     # 7. Construct approved expression and execute via restricted AST calculator.
     if plan.operation in ("relative_percentage_change", "ratio") and val_a == 0:
         return GroundedCalculationResult(
@@ -390,22 +614,34 @@ def execute_grounded_calculation(
             error_message=calc_out.error_message,
         )
 
-    # 8. Direction-aware explanation (neutral unless metric_direction explicitly set).
+    # 8. Direction-aware explanation with accurate positive/negative phrasing.
     direction = fact_b.metric_direction or fact_a.metric_direction
     u_disp = f" {unit_a}" if unit_a and unit_a != "%" else unit_a
     if plan.operation == "relative_percentage_change":
         abs_str = f"{abs_diff_val:g} {abs_diff_unit}".strip() if abs_diff_val is not None else ""
-        if direction == "higher_is_better" and calc_out.value > 0:
-            explanation = (
-                f"From {val_a}{u_disp} to {val_b}{u_disp}: {calc_out.formatted}% relative "
-                f"improvement ({abs_str})."
-            )
-        elif direction == "lower_is_better" and calc_out.value < 0:
-            reduction_pct = abs(calc_out.value)
-            explanation = (
-                f"From {val_a}{u_disp} to {val_b}{u_disp}: {calc_out.formatted}% relative "
-                f"change ({abs_str}; a {reduction_pct:g}% reduction)."
-            )
+        if calc_out.value > 0:
+            if direction == "lower_is_better":
+                explanation = (
+                    f"From {val_a}{u_disp} to {val_b}{u_disp}: {calc_out.formatted}% relative "
+                    f"change ({abs_str})."
+                )
+            else:
+                explanation = (
+                    f"From {val_a}{u_disp} to {val_b}{u_disp}: {calc_out.formatted}% relative "
+                    f"improvement ({abs_str})."
+                )
+        elif calc_out.value < 0:
+            if direction == "lower_is_better":
+                reduction_pct = abs(calc_out.value)
+                explanation = (
+                    f"From {val_a}{u_disp} to {val_b}{u_disp}: {calc_out.formatted}% relative "
+                    f"decrease ({abs_str}; a {reduction_pct:g}% reduction)."
+                )
+            else:
+                explanation = (
+                    f"From {val_a}{u_disp} to {val_b}{u_disp}: {calc_out.formatted}% relative "
+                    f"decrease ({abs_str})."
+                )
         else:
             explanation = (
                 f"From {val_a}{u_disp} to {val_b}{u_disp}: {calc_out.formatted}% relative "
@@ -455,6 +691,7 @@ def validate_and_execute_grounded_calculation(
     store: Store,
     *,
     allowed_document_ids: list[str] | None = None,
+    query: str | None = None,
 ) -> GroundedCalculationResult:
     """Single application-controlled trust boundary: validate against DuckDB, then calculate."""
     validation = validate_extracted_facts(
@@ -488,4 +725,9 @@ def validate_and_execute_grounded_calculation(
             error_code="MISSING_OPERAND_EVIDENCE",
             error_message=reason,
         )
-    return execute_grounded_calculation(plan, validation.valid_facts, validation.valid_citations)
+    return execute_grounded_calculation(
+        plan,
+        validation.valid_facts,
+        validation.valid_citations,
+        query=query,
+    )

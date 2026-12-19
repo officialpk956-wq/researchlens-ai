@@ -250,8 +250,10 @@ The following intermediate diagnostic JSON files remain untouched and untracked 
 - [x] **Groq full batch:** Complete at **8/10** (`eval/results/end_to_end_groq_final.json`, 19 HTTP requests)
 - [x] **Targeted live confirmation:** Complete (`E05`, `E08`, `E10` verified passing in isolated Groq runs)
 - [x] **AgentOS HTTP tests:** Complete (streaming SSE & non-streaming endpoint tests passing)
-- [x] **AgentOS Control Plane connectivity, sessions & traces:** Verified (`os.agno.com` connected to `http://127.0.0.1:7777`; initial document query correctly exposed that `knowledge.duckdb` had zero documents; CLI BGE ingestion then exposed the `embedding_dimension` vs `expected_dimension` keyword mismatch in `cli.py` and `src/runtime.py`, now fixed).
-- [ ] **AgentOS browser document/hybrid verification:** Pending local `knowledge.duckdb` ingestion and AgentOS restart.
+- [x] **AgentOS Control Plane connectivity, sessions & traces:** Verified (`os.agno.com` connected to `http://127.0.0.1:7777`; traces displayed `CoordinatorAgent`, `ResearchAgent`, `GeneralAgent` where applicable, Groq invocations, `research`/`general`/`finalize` steps, and tool records).
+- [x] **AgentOS browser document query:** Passed (`route=document`, `80%`, `baseline.md` evidence, `2` Groq calls).
+- [ ] **AgentOS browser hybrid verification:** Pending rerun after fixing a calculation-direction defect exposed by the live hybrid browser run (actual `-11.1111%` from swapped `((80 - 90) / 90) * 100` versus expected `+12.5%` from `((90 - 80) / 80) * 100`). Phase 7 is not marked complete until the corrected hybrid browser rerun passes.
+
 
 
 
