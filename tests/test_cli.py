@@ -361,3 +361,136 @@ def test_cli_chat_exit_ctrl_c_and_redaction(
 def test_cli_evaluate_offline_and_retrieval_fixture() -> None:
     assert cli.main(["evaluate", "offline"]) == 0
     assert cli.main(["evaluate", "retrieval", "--backend", "fixture", "--final-top-k", "4"]) == 0
+
+
+def test_cli_ingest_bge_passes_expected_dimension_and_local_files_only(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prove cli.py ingest --backend bge passes expected_dimension (never embedding_dimension)."""
+    from src.rag.chunking import DeterministicTestTokenizer
+    from src.rag.embeddings import OfflineHashEmbeddingService
+    from src.runtime import LazyEmbeddingService
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "sample.md").write_text("# Sample\n\nBaseline accuracy was 80%.\n", encoding="utf-8")
+    kb_path = tmp_path / "bge_spy.duckdb"
+
+    captured_bge_kwargs: list[dict[str, object]] = []
+    captured_tok_kwargs: list[dict[str, object]] = []
+
+    def _fake_bge(**kwargs: object) -> OfflineHashEmbeddingService:
+        captured_bge_kwargs.append(dict(kwargs))
+        assert "embedding_dimension" not in kwargs
+        assert kwargs.get("expected_dimension") == 384
+        assert kwargs.get("local_files_only") is True
+        return OfflineHashEmbeddingService(embedding_dimension=384)
+
+    def _fake_tok(model_name: str, *, local_files_only: bool = False) -> DeterministicTestTokenizer:
+        captured_tok_kwargs.append({"model_name": model_name, "local_files_only": local_files_only})
+        return DeterministicTestTokenizer()
+
+    monkeypatch.setattr(cli, "BGEEmbeddingService", _fake_bge)
+    monkeypatch.setattr(cli, "load_hf_tokenizer", _fake_tok)
+
+    rc = cli.main(
+        [
+            "ingest",
+            str(docs),
+            "--backend",
+            "bge",
+            "--local-files-only",
+            "--json",
+            "--db-path",
+            str(kb_path),
+        ],
+        settings=Settings(_env_file=None),
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["backend"] == "bge"
+    assert len(payload["results"]) == 1
+    assert payload["results"][0]["readiness"] == "indexed"
+    assert payload["results"][0]["embeddings_pending"] == 0
+    assert len(captured_bge_kwargs) == 1
+    assert captured_tok_kwargs == [
+        {"model_name": "BAAI/bge-small-en-v1.5", "local_files_only": True}
+    ]
+
+    # Also verify LazyEmbeddingService forwards expected_dimension (not embedding_dimension)
+    import src.runtime as runtime_mod
+
+    runtime_bge_kwargs: list[dict[str, object]] = []
+
+    def _fake_runtime_bge(**kwargs: object) -> OfflineHashEmbeddingService:
+        runtime_bge_kwargs.append(dict(kwargs))
+        assert "embedding_dimension" not in kwargs
+        assert kwargs.get("expected_dimension") == 384
+        return OfflineHashEmbeddingService(embedding_dimension=384)
+
+    monkeypatch.setattr(runtime_mod, "BGEEmbeddingService", _fake_runtime_bge)
+    lazy = LazyEmbeddingService(backend="bge", embedding_dimension=384, local_files_only=True)
+    lazy.encode_query("baseline accuracy")
+    assert len(runtime_bge_kwargs) == 1
+    assert runtime_bge_kwargs[0]["local_files_only"] is True
+
+
+def test_cli_ingest_real_cached_bge_sample_docs_and_vector_query(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Cached real-BGE integration test: ingest 4 sample docs and retrieve baseline.md."""
+    from src.config import ROOT
+    from src.rag.retrieve import retrieve
+    from src.rag.store import Store
+    from src.runtime import LazyEmbeddingService
+    from src.schemas import DocumentLookupInput, RetrievalRequest
+    from src.tools.doc_lookup import lookup_documents
+
+    kb_path = tmp_path / "real_bge_cli.duckdb"
+    cfg = Settings(_env_file=None, database_path=kb_path)
+
+    rc = cli.main(
+        [
+            "ingest",
+            str(ROOT / "data" / "sample_docs"),
+            "--backend",
+            "bge",
+            "--local-files-only",
+            "--json",
+            "--db-path",
+            str(kb_path),
+        ],
+        settings=cfg,
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["backend"] == "bge"
+    assert len(payload["results"]) == 4
+    assert all(r["readiness"] == "indexed" for r in payload["results"])
+    assert all(r["embeddings_pending"] == 0 for r in payload["results"])
+
+    with Store(kb_path, settings=cfg, load_embedding_model=False) as store:
+        inv = lookup_documents(store, DocumentLookupInput(operation="list"))
+        assert inv.total_count == 4
+        assert inv.ready_count == 4
+        assert inv.awaiting_embeddings_count == 0
+
+        embedder = LazyEmbeddingService(
+            backend="bge",
+            model_name=cfg.embedding_model,
+            embedding_dimension=cfg.embedding_dimension,
+            local_files_only=True,
+        )
+        res = retrieve(
+            store,
+            RetrievalRequest(
+                query="What accuracy did the baseline model achieve on the held-out test set?",
+                final_top_k=4,
+            ),
+            embedder,
+        )
+        assert res.status == "ok"
+        assert any(c.filename == "baseline.md" for c in res.selected_chunks)

@@ -408,7 +408,7 @@ def _cmd_ingest(args: argparse.Namespace, settings: Settings) -> int:
             )
             embedder = BGEEmbeddingService(
                 model_name=settings.embedding_model,
-                embedding_dimension=settings.embedding_dimension,
+                expected_dimension=settings.embedding_dimension,
                 local_files_only=args.local_files_only,
             )
 

@@ -60,7 +60,7 @@ class LazyEmbeddingService:
             else:
                 self._service = BGEEmbeddingService(
                     model_name=self._model_name,
-                    embedding_dimension=self._embedding_dimension,
+                    expected_dimension=self._embedding_dimension,
                     local_files_only=self._local_files_only,
                 )
         return self._service

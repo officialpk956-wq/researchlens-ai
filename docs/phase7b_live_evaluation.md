@@ -250,7 +250,9 @@ The following intermediate diagnostic JSON files remain untouched and untracked 
 - [x] **Groq full batch:** Complete at **8/10** (`eval/results/end_to_end_groq_final.json`, 19 HTTP requests)
 - [x] **Targeted live confirmation:** Complete (`E05`, `E08`, `E10` verified passing in isolated Groq runs)
 - [x] **AgentOS HTTP tests:** Complete (streaming SSE & non-streaming endpoint tests passing)
-- [ ] **AgentOS browser Control Plane verification:** Pending (`os.agno.com` connected to local `http://127.0.0.1:7777`)
+- [x] **AgentOS Control Plane connectivity, sessions & traces:** Verified (`os.agno.com` connected to `http://127.0.0.1:7777`; initial document query correctly exposed that `knowledge.duckdb` had zero documents; CLI BGE ingestion then exposed the `embedding_dimension` vs `expected_dimension` keyword mismatch in `cli.py` and `src/runtime.py`, now fixed).
+- [ ] **AgentOS browser document/hybrid verification:** Pending local `knowledge.duckdb` ingestion and AgentOS restart.
+
 
 
 
