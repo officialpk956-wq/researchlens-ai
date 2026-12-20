@@ -4,9 +4,9 @@
 
 ResearchLens AI satisfies the required GenAI Intern case-study scope and implements all listed bonus areas. The submission emphasizes selective RAG, real agent responsibility separation, structured deterministic tools, visible retrieved context, clean modular design, and honest evaluation evidence.
 
-**Repository:** https://github.com/officialpk956-wq/researchlens-ai  
-**Default branch:** `main`  
-**Final submission evidence commit:** `5ef2c67`  
+**Repository:** https://github.com/officialpk956-wq/researchlens-ai
+**Default branch:** `main`
+**Final submission evidence commit:** `5ef2c67`
 **Final grounded hybrid verification:** passed using Groq with three inference calls
 
 ## 2. Required deliverables
@@ -205,5 +205,5 @@ The project implements a selective multi-agent RAG workflow with a Coordinator A
 
 The README provides the architecture, design decisions, trade-offs, reproduction commands, measured results, and known limitations.
 
-Regards,  
+Regards,
 Priyanshu Kumar
