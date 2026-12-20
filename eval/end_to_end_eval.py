@@ -298,6 +298,17 @@ def run_end_to_end_evaluation(
                             "returned_model": None,
                             "provider_error_category": "daily_quota_exhausted",
                             "deterministic_fallback_used": False,
+                            "detected_purpose": "",
+                            "execution_policy": None,
+                            "budget_used": {},
+                            "deadline_status": "ok",
+                            "authorized_tools": [],
+                            "guardrails_executed": [],
+                            "guardrail_rejection_codes": [],
+                            "deterministic_fact_recovery_attempted": False,
+                            "deterministic_fact_recovery_used": False,
+                            "recovered_fact_count": 0,
+                            "fact_recovery_rejection_codes": [],
                             "answer_preview": (
                                 "Skipped live LLM call: confirmed account-level daily quota "
                                 "exhaustion earlier in this evaluation run."
@@ -353,6 +364,37 @@ def run_end_to_end_evaluation(
                         "returned_model": m.model_id or None,
                         "provider_error_category": m.provider_error_category,
                         "deterministic_fallback_used": m.deterministic_fallback_used,
+                        "detected_purpose": m.detected_purpose,
+                        "execution_policy": (
+                            m.execution_policy.model_dump(mode="json")
+                            if m.execution_policy is not None
+                            else None
+                        ),
+                        "budget_used": dict(m.budget_used),
+                        "deadline_status": m.deadline_status,
+                        "authorized_tools": list(m.authorized_tools),
+                        "guardrails_executed": list(m.guardrails_executed),
+                        "guardrail_rejection_codes": list(m.guardrail_rejection_codes),
+                        "deterministic_fact_recovery_attempted": (
+                            m.research_diagnostics.deterministic_fact_recovery_attempted
+                            if m.research_diagnostics is not None
+                            else False
+                        ),
+                        "deterministic_fact_recovery_used": (
+                            m.research_diagnostics.deterministic_fact_recovery_used
+                            if m.research_diagnostics is not None
+                            else False
+                        ),
+                        "recovered_fact_count": (
+                            m.research_diagnostics.recovered_fact_count
+                            if m.research_diagnostics is not None
+                            else 0
+                        ),
+                        "fact_recovery_rejection_codes": (
+                            list(m.research_diagnostics.fact_recovery_rejection_codes)
+                            if m.research_diagnostics is not None
+                            else []
+                        ),
                         "research_diagnostics": (
                             m.research_diagnostics.model_dump(mode="json")
                             if m.research_diagnostics is not None

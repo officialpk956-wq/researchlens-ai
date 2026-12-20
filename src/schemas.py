@@ -476,6 +476,11 @@ class ResearchDiagnostics(BaseModel):
     evidence_rejection_codes: list[str] = Field(default_factory=list)
     reformulation_count: int = Field(default=0, ge=0)
     abstention_branch: str | None = None
+    deterministic_fact_recovery_attempted: bool = False
+    deterministic_fact_recovery_used: bool = False
+    recovered_fact_count: int = Field(default=0, ge=0)
+    fact_recovery_rejection_codes: list[str] = Field(default_factory=list)
+    fact_recovery_reason: str | None = None
 
 
 class ProviderFallbackEvent(BaseModel):
@@ -716,6 +721,20 @@ class EvidenceValidationResult(BaseModel):
     rejected_reasons: list[str] = Field(default_factory=list)
     missing_requirements: list[str] = Field(default_factory=list)
     conflicts: list[str] = Field(default_factory=list)
+
+
+FactRecoveryStatus = Literal["recovered", "rejected", "insufficient"]
+
+
+class FactRecoveryResult(BaseModel):
+    """Deterministic outcome of strict numerical-fact recovery from validated citations."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    recovered_facts: list[ExtractedFact] = Field(default_factory=list)
+    status: FactRecoveryStatus
+    rejection_codes: list[str] = Field(default_factory=list)
+    recovery_reason: str = Field(min_length=1)
 
 
 class CalculationPlan(BaseModel):

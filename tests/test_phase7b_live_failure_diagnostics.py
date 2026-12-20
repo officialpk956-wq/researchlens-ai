@@ -198,8 +198,9 @@ def test_e05_multi_search_short_quotes_omitted_fact_quotes_and_rejections(tmp_pa
         assert r2.status == "answered"
         assert "12.5%" in r2.answer
 
-        # Case 3: Valid citations with omitted facts (facts=[]) -> hybrid abstains safely
-        script_no_facts = OfflineScriptedModel(
+        # Case 3a: Valid baseline + proposed citations with omitted facts (facts=[]) ->
+        # strict deterministic fact recovery extracts both operands and reaches GeneralAgent.
+        script_no_facts_recovered = OfflineScriptedModel(
             [
                 _hybrid_route_msg(),
                 _tool_msg("search_documents", {"query": "baseline proposed accuracy"}),
@@ -216,9 +217,49 @@ def test_e05_multi_search_short_quotes_omitted_fact_quotes_and_rejections(tmp_pa
                         "conflicts": [],
                     }
                 ),
+                _json_msg(
+                    {
+                        "can_calculate": True,
+                        "operation": "relative_percentage_change",
+                        "operand_names": ["baseline_accuracy", "proposed_accuracy"],
+                        "precision": 4,
+                        "explanation": "Relative accuracy improvement baseline->proposed.",
+                    }
+                ),
             ]
         )
-        wf3 = build_workflow(store, svc, model_factory=lambda: script_no_facts, settings=cfg)
+        wf3a = build_workflow(
+            store, svc, model_factory=lambda: script_no_facts_recovered, settings=cfg
+        )
+        r3a = run_query(wf3a, e05_query)
+        assert r3a.status == "answered"
+        assert "12.5%" in r3a.answer
+        assert "calculator" in r3a.tools_used
+        assert r3a.execution_metrics.research_diagnostics is not None
+        assert r3a.execution_metrics.research_diagnostics.deterministic_fact_recovery_used is True
+
+        # Case 3b: Only one numerical citation with facts=[] -> hybrid still abstains safely
+        script_one_cit_no_facts = OfflineScriptedModel(
+            [
+                _hybrid_route_msg(),
+                _tool_msg("search_documents", {"query": "baseline proposed accuracy"}),
+                _json_msg(
+                    {
+                        "sufficient_evidence": True,
+                        "answer": "Baseline achieved 80% accuracy.",
+                        "citations": [
+                            {"chunk_id": base_cid, "quote": BASE_QUOTE},
+                        ],
+                        "facts": [],
+                        "missing_information": [],
+                        "conflicts": [],
+                    }
+                ),
+            ]
+        )
+        wf3 = build_workflow(
+            store, svc, model_factory=lambda: script_one_cit_no_facts, settings=cfg
+        )
         r3 = run_query(wf3, e05_query)
         assert r3.status == "insufficient_evidence"
         assert "calculator" not in r3.tools_used
@@ -226,6 +267,10 @@ def test_e05_multi_search_short_quotes_omitted_fact_quotes_and_rejections(tmp_pa
         assert r3.execution_metrics.research_diagnostics.abstention_branch == (
             "hybrid_insufficient_facts"
         )
+        assert (
+            r3.execution_metrics.research_diagnostics.deterministic_fact_recovery_attempted is True
+        )
+        assert r3.execution_metrics.research_diagnostics.deterministic_fact_recovery_used is False
 
         # Case 4: Wrong metric identity (precision instead of accuracy) -> strictly rejected
         script_wrong_metric = OfflineScriptedModel(

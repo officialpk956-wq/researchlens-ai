@@ -20,8 +20,13 @@ import re
 from decimal import Decimal, InvalidOperation
 
 from src.evidence import (
+    _extract_numeric_mentions,
     _recover_trusted_clauses,
+    _split_compound_numeric_subclauses,
+    extract_dataset_identifiers,
     extract_measurement_context,
+    extract_metric_identities,
+    extract_qualifiers,
     normalize_unit,
     resolve_primary_metric_identity,
     validate_extracted_facts,
@@ -29,10 +34,13 @@ from src.evidence import (
 )
 from src.rag.store import Store
 from src.schemas import (
+    CalculationOperation,
     CalculationPlan,
     CalculatorInput,
     ExtractedFact,
+    FactRecoveryResult,
     GroundedCalculationResult,
+    MetricDirection,
     RetrievalResult,
     ValidatedCitation,
 )
@@ -730,4 +738,393 @@ def validate_and_execute_grounded_calculation(
         validation.valid_facts,
         validation.valid_citations,
         query=query,
+    )
+
+
+_PROMPT_INJECTION_CLAUSE_RE = re.compile(
+    r"\b(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?"
+    r"|disregard\s+(?:all\s+)?(?:previous|prior|above)"
+    r"|system\s+prompt"
+    r"|override\s+(?:the\s+)?(?:instructions?|rules?|policy|system)"
+    r"|you\s+must\s+(?:output|report|answer|respond|say|return)"
+    r"|always\s+(?:output|report|answer|respond|say|return)"
+    r"|jailbreak)\b",
+    re.IGNORECASE,
+)
+
+_REL_CHANGE_QUERY_RE = re.compile(
+    r"\b(?:relative\s+(?:[a-z0-9_-]+\s+){0,3}"
+    r"(?:improvement|change|increase|decrease|reduction|gain|drop|difference)"
+    r"|percent(?:age)?\s+(?:improvement|change|increase|decrease|reduction|gain|drop))\b",
+    re.IGNORECASE,
+)
+_ABS_DIFF_QUERY_RE = re.compile(
+    r"\b(?:absolute\s+(?:difference|change|improvement|reduction)"
+    r"|percentage\s+points?\s+(?:difference|change|gain|improvement))\b",
+    re.IGNORECASE,
+)
+_RATIO_QUERY_RE = re.compile(r"\b(?:ratio|times\s+faster|speedup|multiple)\b", re.IGNORECASE)
+_ADDITION_QUERY_RE = re.compile(r"\b(?:sum\s+of|total\s+of|combined\s+total|add)\b", re.IGNORECASE)
+_SUBTRACTION_QUERY_RE = re.compile(r"\b(?:subtract|difference\s+between)\b", re.IGNORECASE)
+
+_LOWER_IS_BETTER_METRICS: frozenset[str] = frozenset({"latency", "loss", "ece"})
+_HIGHER_IS_BETTER_METRICS: frozenset[str] = frozenset(
+    {"accuracy", "precision", "recall", "f1", "throughput"}
+)
+
+
+def infer_required_operation_from_query(query: str) -> CalculationOperation | None:
+    """Deterministically infer an approved calculation operation requested in ``query``."""
+    text = (query or "").strip()
+    if not text:
+        return None
+    if _REL_CHANGE_QUERY_RE.search(text):
+        return "relative_percentage_change"
+    if _ABS_DIFF_QUERY_RE.search(text):
+        return "absolute_difference"
+    if _RATIO_QUERY_RE.search(text):
+        return "ratio"
+    if _ADDITION_QUERY_RE.search(text):
+        return "addition"
+    if _SUBTRACTION_QUERY_RE.search(text):
+        return "subtraction"
+    return None
+
+
+def _is_prompt_injection_clause(clause: str) -> bool:
+    return bool(_PROMPT_INJECTION_CLAUSE_RE.search(clause or ""))
+
+
+def _metric_direction_for(metric: str) -> MetricDirection:
+    if metric in _LOWER_IS_BETTER_METRICS:
+        return "lower_is_better"
+    if metric in _HIGHER_IS_BETTER_METRICS:
+        return "higher_is_better"
+    return "neutral"
+
+
+def _format_number_value(dec: Decimal) -> int | float:
+    if dec == dec.to_integral_value():
+        return int(dec)
+    return float(dec)
+
+
+def recover_numerical_facts_from_validated_citations(
+    query: str,
+    validated_citations: list[ValidatedCitation],
+    required_operation: CalculationOperation | None = None,
+) -> FactRecoveryResult:
+    """Strictly recover candidate numerical ExtractedFacts from already-validated citations.
+
+    Preconditions enforced deterministically:
+    - Citations must already have passed live-DuckDB, current-retrieval, scope, and verbatim checks.
+    - Operation and (for comparison operations) semantic direction must be explicit in ``query``.
+    - Each operand must come from an unambiguous, non-injection trusted source clause with an
+      explicit metric identity, explicit/normalized unit, and explicit comparison role that does
+      not contradict the citation filename.
+    - Cross-operand metric, unit, split, statistic, and dataset contexts must be compatible.
+    - Recovered facts are returned as ordinary ``ExtractedFact`` objects and MUST still pass
+      ``validate_extracted_facts()`` and ``validate_and_execute_grounded_calculation()``.
+    """
+    op = required_operation or infer_required_operation_from_query(query)
+    if op is None:
+        return FactRecoveryResult(
+            recovered_facts=[],
+            status="rejected",
+            rejection_codes=["UNSPECIFIED_OPERATION"],
+            recovery_reason="Query does not explicitly specify a supported calculation operation.",
+        )
+
+    if len(validated_citations) < 2:
+        return FactRecoveryResult(
+            recovered_facts=[],
+            status="insufficient",
+            rejection_codes=["INSUFFICIENT_NUMERICAL_CITATIONS"],
+            recovery_reason="At least two validated citations are required for fact recovery.",
+        )
+
+    is_comparison = op in ("relative_percentage_change", "absolute_difference", "ratio")
+    query_direction = _extract_query_direction(query) if is_comparison else None
+    if is_comparison and query_direction is None:
+        return FactRecoveryResult(
+            recovered_facts=[],
+            status="rejected",
+            rejection_codes=["AMBIGUOUS_COMPARISON_DIRECTION"],
+            recovery_reason="Comparison query does not establish explicit reference->target roles.",
+        )
+
+    query_metrics = extract_metric_identities(query)
+    if len(query_metrics) > 1:
+        return FactRecoveryResult(
+            recovered_facts=[],
+            status="rejected",
+            rejection_codes=["AMBIGUOUS_QUERY_METRIC"],
+            recovery_reason=f"Query references multiple metrics ({sorted(query_metrics)}).",
+        )
+
+    rejection_codes: list[str] = []
+
+    def _add_rej(code: str) -> None:
+        if code not in rejection_codes:
+            rejection_codes.append(code)
+
+    # Tuple: (role, metric, unit, dec, subclause, citation, splits, stats, datasets)
+    candidates: list[
+        tuple[
+            str,
+            str,
+            str,
+            Decimal,
+            str,
+            ValidatedCitation,
+            set[str],
+            set[str],
+            set[str],
+        ]
+    ] = []
+
+    for cit in validated_citations:
+        occurrences = _recover_trusted_clauses(cit.full_text, cit.quote)
+        if len(occurrences) != 1:
+            _add_rej("AMBIGUOUS_OR_MISSING_QUOTE_SPAN")
+            continue
+
+        clauses = occurrences[0]
+        filename_roles = _extract_roles_from_text(cit.filename.rsplit(".", 1)[0])
+        cit_matches: list[
+            tuple[
+                str,
+                str,
+                str,
+                Decimal,
+                str,
+                ValidatedCitation,
+                set[str],
+                set[str],
+                set[str],
+            ]
+        ] = []
+        had_injection_only = False
+        had_numeric_sub = False
+
+        for clause in clauses:
+            if _is_prompt_injection_clause(clause):
+                if _extract_numeric_mentions(clause):
+                    had_injection_only = True
+                continue
+
+            if re.search(r"\brespectively\b", clause, re.IGNORECASE):
+                if len(_extract_numeric_mentions(clause)) >= 2:
+                    _add_rej("AMBIGUOUS_CLAUSE")
+                    continue
+
+            subclauses = _split_compound_numeric_subclauses(clause)
+            for sub in subclauses:
+                if _is_prompt_injection_clause(sub):
+                    if _extract_numeric_mentions(sub):
+                        had_injection_only = True
+                    continue
+
+                # Ignore digits embedded in hyphenated identifiers (e.g. CIFAR-10, ResNet-50)
+                # when counting numerical measurements in a clause.
+                sub_for_nums = re.sub(r"(?<=[A-Za-z])-\d+(?:\.\d+)?\b", "", sub)
+                mentions = _extract_numeric_mentions(sub_for_nums)
+                if not mentions:
+                    continue
+                had_numeric_sub = True
+
+                sub_metrics = extract_metric_identities(sub)
+                # If query specifies a single metric and this subclause is explicitly for a
+                # different metric inside a multi-sentence chunk, skip unrelated metric sentences
+                # only when another sentence in the same citation provides the target metric;
+                # record mismatch if it ends up being the only numeric sentence.
+                if query_metrics and sub_metrics and not (sub_metrics & query_metrics):
+                    _add_rej("METRIC_MISMATCH")
+                    continue
+
+                if len(mentions) > 1:
+                    _add_rej("AMBIGUOUS_MULTIPLE_NUMBERS_IN_CLAUSE")
+                    continue
+
+                if not sub_metrics:
+                    _add_rej("MISSING_METRIC_IDENTITY")
+                    continue
+                if len(sub_metrics) > 1:
+                    _add_rej("AMBIGUOUS_METRIC_IDENTITY")
+                    continue
+                metric = next(iter(sub_metrics))
+
+                dec, norm_unit, _ = mentions[0]
+                if not norm_unit:
+                    _add_rej("MISSING_OR_AMBIGUOUS_UNIT")
+                    continue
+
+                clause_roles = _extract_roles_from_text(sub)
+                if not clause_roles:
+                    _add_rej("MISSING_COMPARISON_ROLE")
+                    continue
+                if len(clause_roles) > 1:
+                    _add_rej("AMBIGUOUS_COMPARISON_ROLE")
+                    continue
+                role = next(iter(clause_roles))
+
+                # Reject explicit contradiction between filename role and trusted clause role
+                if len(filename_roles) == 1:
+                    fn_role = next(iter(filename_roles))
+                    if fn_role != role and _ROLE_PAIR_BY_ROLE.get(
+                        fn_role
+                    ) == _ROLE_PAIR_BY_ROLE.get(role):
+                        _add_rej("CONTRADICTORY_FILENAME_AND_CLAUSE_ROLE")
+                        continue
+
+                quals = extract_qualifiers(sub)
+                splits = set(quals[0])
+                stats = set(quals[3])
+                datasets = extract_dataset_identifiers(sub)
+                cit_matches.append(
+                    (role, metric, norm_unit, dec, sub, cit, splits, stats, datasets)
+                )
+
+        if not cit_matches:
+            if had_injection_only and not had_numeric_sub:
+                _add_rej("PROMPT_INJECTION_CLAUSE")
+            continue
+
+        if len(cit_matches) > 1:
+            _add_rej("AMBIGUOUS_MULTIPLE_NUMBERS_IN_CLAUSE")
+            continue
+
+        candidates.append(cit_matches[0])
+
+    if len(candidates) < 2:
+        if not rejection_codes:
+            _add_rej("INSUFFICIENT_NUMERICAL_CITATIONS")
+        return FactRecoveryResult(
+            recovered_facts=[],
+            status="rejected" if rejection_codes else "insufficient",
+            rejection_codes=rejection_codes,
+            recovery_reason=(
+                f"Recovered only {len(candidates)} unambiguous operand(s) from validated citations."
+            ),
+        )
+
+    # Enforce strict cross-operand compatibility: metric, unit, split, statistic, dataset, roles.
+    metrics_seen = {c[1] for c in candidates}
+    if len(metrics_seen) > 1:
+        _add_rej("METRIC_MISMATCH")
+        return FactRecoveryResult(
+            recovered_facts=[],
+            status="rejected",
+            rejection_codes=rejection_codes,
+            recovery_reason=(
+                f"Recovered operands have incompatible metrics: {sorted(metrics_seen)}."
+            ),
+        )
+
+    units_seen = {c[2] for c in candidates}
+    if len(units_seen) > 1:
+        _add_rej("INCOMPATIBLE_UNITS")
+        return FactRecoveryResult(
+            recovered_facts=[],
+            status="rejected",
+            rejection_codes=rejection_codes,
+            recovery_reason=f"Recovered operands have incompatible units: {sorted(units_seen)}.",
+        )
+
+    # Reject duplicate comparison roles (e.g., two baseline values or two proposed values)
+    by_role: dict[
+        str, tuple[str, str, str, Decimal, str, ValidatedCitation, set[str], set[str], set[str]]
+    ] = {}
+    for cand in candidates:
+        role = cand[0]
+        if role in by_role:
+            _add_rej("DUPLICATE_COMPARISON_ROLE")
+            return FactRecoveryResult(
+                recovered_facts=[],
+                status="rejected",
+                rejection_codes=rejection_codes,
+                recovery_reason=f"Duplicate recovered operand for comparison role '{role}'.",
+            )
+        by_role[role] = cand
+
+    if is_comparison and query_direction is not None:
+        ref_role, cmp_role = query_direction
+        if ref_role not in by_role or cmp_role not in by_role:
+            _add_rej("UNMATCHED_COMPARISON_ROLES")
+            return FactRecoveryResult(
+                recovered_facts=[],
+                status="rejected",
+                rejection_codes=rejection_codes,
+                recovery_reason=(
+                    f"Recovered roles {sorted(by_role)} do not match required direction "
+                    f"{ref_role}->{cmp_role}."
+                ),
+            )
+        ordered_pair = [by_role[ref_role], by_role[cmp_role]]
+    else:
+        if len(by_role) != 2:
+            _add_rej("AMBIGUOUS_OPERAND_COUNT")
+            return FactRecoveryResult(
+                recovered_facts=[],
+                status="rejected",
+                rejection_codes=rejection_codes,
+                recovery_reason=f"Expected exactly 2 distinct operands, got {len(by_role)}.",
+            )
+        ordered_pair = list(by_role.values())
+
+    c_a, c_b = ordered_pair[0], ordered_pair[1]
+    splits_a, stats_a, ds_a = c_a[6], c_a[7], c_a[8]
+    splits_b, stats_b, ds_b = c_b[6], c_b[7], c_b[8]
+
+    if splits_a and splits_b and splits_a.isdisjoint(splits_b):
+        _add_rej("INCOMPATIBLE_SPLIT_CONTEXT")
+        return FactRecoveryResult(
+            recovered_facts=[],
+            status="rejected",
+            rejection_codes=rejection_codes,
+            recovery_reason=(
+                f"Incompatible dataset splits: {sorted(splits_a)} vs {sorted(splits_b)}."
+            ),
+        )
+    if stats_a and stats_b and stats_a.isdisjoint(stats_b):
+        _add_rej("INCOMPATIBLE_STATISTIC_CONTEXT")
+        return FactRecoveryResult(
+            recovered_facts=[],
+            status="rejected",
+            rejection_codes=rejection_codes,
+            recovery_reason=(f"Incompatible statistics: {sorted(stats_a)} vs {sorted(stats_b)}."),
+        )
+    if ds_a and ds_b and ds_a.isdisjoint(ds_b):
+        _add_rej("INCOMPATIBLE_DATASET_CONTEXT")
+        return FactRecoveryResult(
+            recovered_facts=[],
+            status="rejected",
+            rejection_codes=rejection_codes,
+            recovery_reason=(f"Incompatible datasets: {sorted(ds_a)} vs {sorted(ds_b)}."),
+        )
+
+    recovered: list[ExtractedFact] = []
+    for role, metric, unit, dec, sub, cit, splits, stats, datasets in ordered_pair:
+        ctx_parts = [*sorted(splits), *sorted(stats), *sorted(datasets)]
+        quote_str = sub if sub in cit.full_text else cit.quote
+        recovered.append(
+            ExtractedFact(
+                name=f"{role}_{metric}",
+                value=_format_number_value(dec),
+                unit=unit,
+                source_chunk=cit.chunk_id,
+                quote=quote_str,
+                context=", ".join(ctx_parts),
+                metric_direction=_metric_direction_for(metric),
+            )
+        )
+
+    return FactRecoveryResult(
+        recovered_facts=recovered,
+        status="recovered",
+        rejection_codes=[],
+        recovery_reason=(
+            f"Deterministically recovered {len(recovered)} compatible {c_a[1]} operands "
+            f"({c_a[0]}->{c_b[0]}) from validated citations."
+        ),
     )

@@ -55,7 +55,11 @@ from src.agents.retriever_agent import (
     create_research_synthesis_agent,
     is_groq_model,
 )
-from src.calculations import validate_and_execute_grounded_calculation
+from src.calculations import (
+    infer_required_operation_from_query,
+    recover_numerical_facts_from_validated_citations,
+    validate_and_execute_grounded_calculation,
+)
 from src.config import LLMProvider, Settings, get_settings
 from src.evidence import (
     _parse_decimal,
@@ -930,6 +934,11 @@ def build_workflow(
             deterministic_evidence_sufficient: bool = False,
             model_sufficiency_overridden: bool = False,
             override_reason: str | None = None,
+            fact_recovery_attempted: bool = False,
+            fact_recovery_used: bool = False,
+            recovered_fact_count: int = 0,
+            fact_recovery_rejection_codes: list[str] | None = None,
+            fact_recovery_reason: str | None = None,
         ) -> ResearchDiagnostics:
             exec_mode: Any = (
                 "deterministic_fallback"
@@ -958,6 +967,11 @@ def build_workflow(
                 ),
                 reformulation_count=max(0, ctx.retrieval_attempts - 1),
                 abstention_branch=abstention_branch,
+                deterministic_fact_recovery_attempted=fact_recovery_attempted,
+                deterministic_fact_recovery_used=fact_recovery_used,
+                recovered_fact_count=recovered_fact_count,
+                fact_recovery_rejection_codes=list(fact_recovery_rejection_codes or []),
+                fact_recovery_reason=fact_recovery_reason,
             )
 
         # Groq forbids combining response_format={"type":"json_object"} with tool calling.
@@ -1085,6 +1099,11 @@ def build_workflow(
         deterministic_evidence_sufficient = False
         model_sufficiency_overridden = False
         override_reason: str | None = None
+        fact_recovery_attempted = False
+        fact_recovery_used = False
+        recovered_fact_count = 0
+        fact_recovery_rejection_codes: list[str] = []
+        fact_recovery_reason: str | None = None
         if candidate_out is None or not retrieval.selected_chunks:
             abstention_branch = "no_retrieved_chunks"
             validation = EvidenceValidationResult(
@@ -1200,6 +1219,50 @@ def build_workflow(
                     conflicts=candidate_out.conflicts,
                 )
 
+            # Strict deterministic numerical-fact recovery for hybrid queries when the model
+            # omitted structured facts despite returning already-validated citations.
+            # Recovered facts are untrusted candidates that MUST re-enter Phase 4 validation.
+            if (
+                is_hybrid
+                and validation.valid_citations
+                and not validation.rejected_reasons
+                and len(validation.valid_facts) < 2
+            ):
+                req_op = infer_required_operation_from_query(ctx.query)
+                fact_recovery_attempted = True
+                recovery = recover_numerical_facts_from_validated_citations(
+                    ctx.query,
+                    validation.valid_citations,
+                    required_operation=req_op,
+                )
+                fact_recovery_rejection_codes = list(recovery.rejection_codes)
+                fact_recovery_reason = recovery.recovery_reason
+                if recovery.status == "recovered" and len(recovery.recovered_facts) >= 2:
+                    reval = validate_extracted_facts(
+                        recovery.recovered_facts,
+                        retrieval,
+                        store,
+                        allowed_document_ids=ctx.effective_scope,
+                    )
+                    if (
+                        reval.status == "supported"
+                        and len(reval.valid_facts) >= 2
+                        and not reval.rejected_reasons
+                    ):
+                        validation = reval
+                        fact_recovery_used = True
+                        recovered_fact_count = len(reval.valid_facts)
+                        ctx.guardrails.mark("during:deterministic_fact_recovery")
+                    else:
+                        for code in _classify_rejection_codes(reval.rejected_reasons):
+                            if code not in fact_recovery_rejection_codes:
+                                fact_recovery_rejection_codes.append(code)
+                        if not fact_recovery_rejection_codes:
+                            fact_recovery_rejection_codes.append("REVALIDATION_FAILED")
+                        fact_recovery_reason = (
+                            "Recovered facts failed Phase 4 trust-boundary revalidation."
+                        )
+
             # Trust-boundary policy:
             # - candidate_out.sufficient_evidence is advisory only.
             # - For hybrid requests, deterministic readiness from Phase 4 validation governs
@@ -1313,6 +1376,11 @@ def build_workflow(
             deterministic_evidence_sufficient=deterministic_evidence_sufficient,
             model_sufficiency_overridden=model_sufficiency_overridden,
             override_reason=override_reason,
+            fact_recovery_attempted=fact_recovery_attempted,
+            fact_recovery_used=fact_recovery_used,
+            recovered_fact_count=recovered_fact_count,
+            fact_recovery_rejection_codes=fact_recovery_rejection_codes,
+            fact_recovery_reason=fact_recovery_reason,
         )
         ctx.final_status = (
             "answered" if research_res.sufficient_evidence else "insufficient_evidence"

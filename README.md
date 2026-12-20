@@ -6,7 +6,7 @@
 
 ## 1. Run It in 3 Commands (Windows `cmd.exe`)
 
-Copy `.env.example` to `.env` and add free hosted keys (`GROQ_API_KEY` primary; `OPENROUTER_API_KEY` free availability fallback; never commit `.env`). Offline arithmetic, document inventory, retrieval, and all `310` pytest tests require **zero** API keys.
+Copy `.env.example` to `.env` and add free hosted keys (`GROQ_API_KEY` primary; `OPENROUTER_API_KEY` free availability fallback; never commit `.env`). Offline arithmetic, document inventory, retrieval, and all `329` pytest tests require **zero** API keys.
 
 ```bat
 REM 1. Create venv and install pinned dependencies
@@ -134,6 +134,8 @@ All 16 invariants are enforced deterministically and backed by offline regressio
 ### What "Grounded" Means Here
 A document-based answer is grounded **only** when all nine conditions hold: (1) supporting chunks came from the current authorized retrieval; (2) each citation references a live DuckDB chunk; (3) the quote exists verbatim in trusted chunk text; (4) document and section metadata are retained; (5) numerical values and units match the trusted clause; (6) metric, split, statistic, and dataset qualifiers are compatible; (7) calculation operands have validated provenance; (8) comparison direction matches the user's semantic request; and (9) the final response includes an `Evidence` section. **Explicit limitation:** deterministic validation does **not** prove arbitrary semantic entailment of all non-numerical prose.
 
+- **Deterministic fact recovery (hybrid fallback):** **Decision:** recover candidate numerical facts deterministically from already-validated citations when a free model omits `facts` (`facts=[]`), then re-validate every recovered fact through the existing Phase 4 trust boundary. **Alternative:** retry the LLM or accept repeated abstention. **Why:** free models can omit structured facts even when returning valid citations; strict recovery improves availability without adding an LLM call or weakening provenance. **Trade-off:** supports only explicitly represented, unambiguous numerical relations and otherwise abstains.
+
 ### Failure Taxonomy (All User-Facing Provider Errors Are Sanitized)
 
 | Failure Mode | Deterministic Handling |
@@ -230,6 +232,7 @@ Every CLI and AgentOS response conforms to `FinalResponse` (`src/schemas.py`) wi
 | **E10** | Document paraphrase (`notes.md`) | **PASS** | `document` / `ResearchAgent` / `search_documents` (Unicode NFC explanation) | 2 | [end_to_end_groq_e10_compat_rerun.json](eval/results/end_to_end_groq_e10_compat_rerun.json) (`56a92b7`) |
 
 - **AgentOS Browser Control Plane (`os.agno.com` → `http://127.0.0.1:7777`):** Verified live for document (`80%`, `baseline.md`) and hybrid `E05` (`+12.5%`, `10 pp`), including sessions and full trace trees.
+- **Four-layer E05 diagnostic abstentions:** Two subsequent live Groq E05 runs on commit `6c838ba` (`eval/results/end_to_end_groq_e05_four_layer_rerun.json` and `eval/results/end_to_end_groq_e05_four_layer_retry.json`, preserved as diagnostics) returned safe abstentions (`status=insufficient_evidence`, `2` HTTP calls each): Groq retrieved and cited `baseline.md` and `proposed.md` (`citations_after_validation=2`) but omitted `facts=[]` with `candidate_sufficient_evidence=false`. This motivated the strict deterministic fact-recovery fallback above (offline-verified; no new live run executed).
 - **Groq vs. OpenRouter compatibility:** Groq forbids combining `response_format={"type":"json_object"}` with `tools`; Groq therefore executes bounded deterministic retrieval followed by one tool-free JSON synthesis call, while OpenRouter retains native `search_documents` tool calling (`nvidia/nemotron-3.5-super-vl:free` scored `14/15` routing and `4/4` tool probes before its `50/day` quota). See [docs/phase7b_live_evaluation.md](docs/phase7b_live_evaluation.md).
 
 ---
