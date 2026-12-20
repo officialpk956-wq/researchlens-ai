@@ -265,6 +265,8 @@ This section maps the case-study scoring criteria directly to inspectable implem
 | **Code Quality** | The repository uses typed Pydantic boundaries, deterministic failure categories, sanitized logs, focused regression suites, Ruff lint/format checks, dependency validation, and offline tests. The latest UI checkpoint records `348` passing tests, while evaluation reports remain versioned and distinguish diagnostic runs from final evidence. | `pyproject.toml`, `requirements.lock`, `tests/`, `offline_test.py`, `sync_colab.py`, `eval/results/` |
 | **Thinking** | The README states decisions, rejected alternatives, and trade-offs: deterministic guardrails instead of a verifier agent; least-privilege dispatch instead of trusting tool calls; one deadline instead of unrelated timeouts; exact DuckDB retrieval instead of premature ANN infrastructure; and honest disclosure of free-tier, corpus-size, OCR, and semantic-entailment limitations. | Sections 2, 4, 6, 7, 8, 10, and 12 of this README |
 
+For the detailed criterion-by-criterion analysis, see [Evaluation Guide](docs/EVALUATION_GUIDE.md).
+
 ### Why this is more than prompt chaining
 
 Prompt chaining passes text from one model call to another and trusts the result. ResearchLens instead maintains typed state and deterministic trust boundaries between steps. A model may propose a route, citation, extracted fact, or calculation plan, but application code independently verifies authorization, current retrieval membership, verbatim source text, numerical provenance, semantic comparison direction, request budgets, and final response structure. Unsafe or unsupported proposals are rejected, clarified, or converted into evidence-aware abstentions.
