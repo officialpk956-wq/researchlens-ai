@@ -17,6 +17,7 @@ dependencies = [
     "pypdf>=5,<8",
     "rich>=13.7,<15",
     "sentence-transformers>=3,<6",
+    "streamlit>=1.40,<2",
 ]
 
 [project.optional-dependencies]

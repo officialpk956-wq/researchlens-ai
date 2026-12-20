@@ -116,3 +116,25 @@ Only controls actually implemented and tested in this repository are listed:
 | **Retry explosion** | SDK retries disabled; one central retry owner enforces `max_transient_retries=2`, `MAX_OUTPUT_REPAIR_ATTEMPTS=1`, monotonic deadline, and `InferenceBudget`. | `src/agents/provider.py`, `src/workflow.py` |
 | **Provider / paid-model substitution** | Free-only model allowlist validated before any HTTP call (`GROQ_FREE_MODEL_ALLOWLIST` and OpenRouter `:free` / `openrouter/free` only). | `src/config.py`, `src/guardrails.py` |
 | **Stale evidence** | Validation verifies every cited chunk against live DuckDB rows and the current request's retrieved chunk map, rejecting post-reindex stale chunk IDs. | `src/evidence.py`, `src/calculations.py` |
+
+---
+
+## 6. Streamlit UI Architecture & Trust Boundaries
+
+The Streamlit interface (`streamlit_app.py` + `src/ui/`) is strictly a **thin presentation adapter** over the existing four-layer production runtime:
+
+1. **UI-to-runtime boundary:**
+   - `streamlit_app.py` owns only page layout, cached immutable `LazyEmbeddingService`, and tab routing.
+   - `src/ui/services.py` delegates every query to `ResearchLensRuntime` + `run_query()`, every inventory view to `lookup_documents()`, and every upload to `ingest_file()` + `store.embed_pending_documents()`.
+   - `src/ui/rendering.py` builds pure, offline-testable view-models (`AnswerView`, `LayerStatus`, `Execution Details`) strictly from `FinalResponse` and `FinalResponse.execution_metrics`, scrubbing API keys, auth headers, and local absolute paths.
+   - **Why business logic remains outside Streamlit:** Keeping routing, retrieval, tool authorization, evidence validation, and guardrails exclusively in `src/` ensures CLI, AgentOS, and Streamlit enforce identical invariants with zero drift.
+2. **Session-state rules (`src/ui/state.py`):**
+   - UI chat history (`messages`) is strictly separate from backend workflow sessions; requests remain stateless (no implied conversational memory).
+   - No API keys, credentials, or raw uploaded bytes are ever written to `st.session_state` (enforced by `assert_no_secrets_in_state()`).
+   - A per-request lock (`is_running` + `active_request_id`) prevents duplicate concurrent submissions from repeated clicks.
+   - Only immutable `LazyEmbeddingService` is cached via `@st.cache_resource`; user answers and uploads are never globally cached.
+3. **Upload trust boundary (`src/ui/services.py`):**
+   - Validates extension (`.pdf`, `.md`, `.txt`), strips directory components to block path traversal or arbitrary server paths, and enforces a `10 MB` default size limit.
+   - Materializes uploads inside `tempfile.TemporaryDirectory()` for `ingest_file()` (preserving SHA-256 deduplication and `indexed`/`awaiting_embeddings` readiness) and deletes temporary files immediately on exit.
+   - Provider/model selections create request-scoped `Settings` via `model_copy()` and never mutate `.env`.
+

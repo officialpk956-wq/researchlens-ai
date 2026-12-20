@@ -672,6 +672,36 @@ def _cmd_serve(args: argparse.Namespace, settings: Settings) -> int:
     return 0
 
 
+def _cmd_ui(args: argparse.Namespace, settings: Settings) -> int:
+    """Launch the local Streamlit workspace bound to localhost without mutating .env."""
+    import os
+
+    app_path = Path(__file__).resolve().parent / "streamlit_app.py"
+    env = os.environ.copy()
+    env["RESEARCHLENS_UI_PROVIDER"] = settings.llm_provider
+    env["RESEARCHLENS_UI_MODEL"] = settings.model_for_provider(settings.llm_provider)
+    env["RESEARCHLENS_UI_BACKEND"] = args.backend
+    env["RESEARCHLENS_UI_LOCAL_FILES_ONLY"] = "1" if args.local_files_only else "0"
+    env.setdefault("AGNO_TELEMETRY", "false")
+    env.setdefault("STREAMLIT_BROWSER_GATHER_USAGE_STATS", "false")
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "streamlit",
+        "run",
+        str(app_path),
+        "--server.address",
+        args.host,
+        "--server.port",
+        str(args.port),
+    ]
+    if args.headless:
+        cmd += ["--server.headless", "true"]
+    proc = subprocess.run(cmd, env=env, check=False)
+    return int(proc.returncode)
+
+
 def _apply_provider_overrides(
     settings: Settings,
     provider: str | None,
@@ -785,6 +815,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--local-files-only", action="store_true")
     _add_provider_opts(p_srv)
 
+    p_ui = sub.add_parser("ui", help="Start the local Streamlit research workspace.")
+    p_ui.add_argument("--host", default="127.0.0.1")
+    p_ui.add_argument("--port", type=int, default=8501)
+    p_ui.add_argument("--backend", choices=("bge", "fixture"), default="bge")
+    p_ui.add_argument("--local-files-only", action="store_true")
+    p_ui.add_argument("--headless", action="store_true")
+    _add_provider_opts(p_ui)
+
     return parser
 
 
@@ -818,6 +856,8 @@ def main(
             return _cmd_evaluate(args)
         if args.command == "serve":
             return _cmd_serve(args, cfg)
+        if args.command == "ui":
+            return _cmd_ui(args, cfg)
         return 2
     except DatabaseBusyError as exc:
         _make_console(stderr=True).print(Text(f"Database busy: {exc}"))

@@ -6,7 +6,7 @@
 
 ## 1. Run It in 3 Commands (Windows `cmd.exe`)
 
-Copy `.env.example` to `.env` and add free hosted keys (`GROQ_API_KEY` primary; `OPENROUTER_API_KEY` free availability fallback; never commit `.env`). Offline arithmetic, document inventory, retrieval, and all `329` pytest tests require **zero** API keys.
+Copy `.env.example` to `.env` and add free hosted keys (`GROQ_API_KEY` primary; `OPENROUTER_API_KEY` free availability fallback; never commit `.env`). Offline arithmetic, document inventory, retrieval, and all `348` pytest tests require **zero** API keys.
 
 ```bat
 REM 1. Create venv and install pinned dependencies
@@ -15,12 +15,26 @@ python -m venv .venv && .venv\Scripts\python.exe -m pip install -r requirements.
 REM 2. Ingest the 4 sample documents into local DuckDB with BGE-small-en-v1.5 embeddings
 .venv\Scripts\python.exe cli.py ingest data\sample_docs --backend bge --local-files-only
 
-REM 3. Ask a question via Rich CLI or launch Agno AgentOS Control Plane (http://127.0.0.1:7777)
+REM 3. Ask a question via Rich CLI, launch Streamlit UI, or launch Agno AgentOS Control Plane
 .venv\Scripts\python.exe cli.py ask "Compute 18 * 24 + 7"
+.venv\Scripts\python.exe cli.py ui --provider groq --model openai/gpt-oss-120b --local-files-only
 .venv\Scripts\python.exe cli.py serve --provider groq --model openai/gpt-oss-120b --host 127.0.0.1 --port 7777 --local-files-only
 ```
 
 Connect **https://os.agno.com** to `http://127.0.0.1:7777` to inspect live sessions, runs, and OpenTelemetry trace trees. For deterministic offline workflow verification (0 HTTP calls), run `.venv\Scripts\python.exe cli.py evaluate offline`.
+
+### Streamlit Local Research Workspace
+ResearchLens includes a thin, localhost-bound Streamlit UI (`streamlit_app.py` + `src/ui/`) over the exact same four-layer Agno runtime—duplicating zero routing, retrieval, calculation, provider fallback, or guardrail logic.
+
+> *Screenshot placeholder:* Save a local screenshot at `docs/assets/streamlit_workspace.png` after launching the UI and embed it here (`![ResearchLens AI Streamlit Workspace](docs/assets/streamlit_workspace.png)`).
+
+- **Launch (Windows `cmd.exe`, localhost `127.0.0.1:8501`, no public tunneling):**
+  ```bat
+  .venv\Scripts\python.exe cli.py ui --provider groq --model openai/gpt-oss-120b --local-files-only
+  ```
+  Or directly: `.venv\Scripts\python.exe -m streamlit run streamlit_app.py --server.address 127.0.0.1`
+- **Features:** ChatGPT-style stateless workspace with 7 sample-query buttons, free-only Groq/OpenRouter selector (readiness status without exposing keys, availability-only fallback notice), `.pdf`/`.md`/`.txt` upload & SHA-256 deduplicated ingestion tab (10 MB cap, temp files deleted immediately), expandable `Evidence and citations`, deterministic calculation summary, four-layer status strip, and sanitized `Execution details`.
+- **Privacy & limitations:** API keys are read only from local `.env` and never stored in browser session state; requests are stateless (no hidden conversational memory); no fake token streaming; standalone CLI/UI document deletion is intentionally omitted. See [docs/architecture.md](docs/architecture.md#6-streamlit-ui-architecture--trust-boundaries).
 
 ---
 
