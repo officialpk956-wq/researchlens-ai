@@ -34,7 +34,7 @@ ResearchLens includes a thin, localhost-bound Streamlit UI (`streamlit_app.py` +
   ```
   Or directly: `.venv\Scripts\python.exe -m streamlit run streamlit_app.py --server.address 127.0.0.1`
 - **Features:** ChatGPT-style stateless workspace with 7 sample-query buttons, free-only Groq/OpenRouter selector (readiness status without exposing keys, availability-only fallback notice), `.pdf`/`.md`/`.txt` upload & SHA-256 deduplicated ingestion tab (10 MB cap, temp files deleted immediately), expandable `Evidence and citations`, deterministic calculation summary, four-layer status strip, and sanitized `Execution details`.
-- **Privacy & limitations:** API keys are read only from local `.env` and never stored in browser session state; requests are stateless (no hidden conversational memory); no fake token streaming; standalone CLI/UI document deletion is intentionally omitted. See [docs/architecture.md](docs/architecture.md#6-streamlit-ui-architecture--trust-boundaries).
+- **Privacy & limitations:** API keys are read only from local `.env` and never stored in browser session state; requests are stateless (no hidden conversational memory); no fake token streaming; standalone CLI/UI document deletion is intentionally omitted. The UI trust boundary is summarized in [the PRD](docs/ResearchLens_PRD.md#fr-11-interfaces).
 
 ---
 
@@ -108,7 +108,7 @@ flowchart TD
 
 ## 5. System Invariants
 
-All 16 invariants are enforced deterministically and backed by offline regression tests (full invariant-to-test traceability table in [docs/architecture.md](docs/architecture.md#2-system-invariants--regression-test-traceability)):
+All 16 invariants are enforced deterministically and backed by offline regression tests across `tests/test_four_layer_architecture.py`, the workflow suites, provider tests, evidence tests, and grounded-calculation tests:
 
 1. General queries do not invoke RAG.
 2. Pure arithmetic and document inventory use zero LLM calls.
@@ -139,7 +139,7 @@ All 16 invariants are enforced deterministically and backed by offline regressio
 | **Workflow Backend** | Registered, Pydantic-validated Python functions | Arbitrary model-generated execution (`eval`/`exec`/SQL/shell) |
 
 - **Decision:** Least-privilege tools per agent. **Alternative:** Give every agent all tools. **Why rejected:** Larger attack surface, unpredictable free-model tool selection, and weaker traces. **Trade-off:** More explicit orchestration (`ResearchHandoff`), but safer and easier to test.
-- **Structured I/O:** `search_documents` (`query`, `document_ids`, `filenames`, `top_k` → `RetrievalResult` chunks with ID/doc/filename/text/section/score); `calculator` (validated grounded plan or restricted AST expression → value, unit, formula, absolute difference, citations/status); `doc_lookup` (metadata operation + authorized scope → counts and `DocumentMetadata`). See [docs/architecture.md](docs/architecture.md#3-tool-contracts--authorization-matrix).
+- **Structured I/O:** `search_documents` (`query`, `document_ids`, `filenames`, `top_k` → `RetrievalResult` chunks with ID/doc/filename/text/section/score); `calculator` (validated grounded plan or restricted AST expression → value, unit, formula, absolute difference, citations/status); `doc_lookup` (metadata operation + authorized scope → counts and `DocumentMetadata`). The authorization and acceptance rules are defined in [the PRD](docs/ResearchLens_PRD.md#fr-06-structured-tool-execution).
 
 ---
 
@@ -180,7 +180,7 @@ A document-based answer is grounded **only** when all nine conditions hold: (1) 
 4. **350/50 chunking:** Measured starting configuration for this corpus—dataset-specific, not a universal optimum.
 
 ### Document Lifecycle Summary
-Accepts `.pdf`, `.md`, `.txt`; warns and marks `empty`/`not_indexed` on scanned image-only PDFs (no OCR); hashes raw bytes with SHA-256 to skip duplicate aliases (`skipped_duplicate`) and transactionally retire stale records if a modified file matches another canonical SHA-256; atomically replaces stale chunks/embeddings on content change; marks documents `indexed` only when all chunks have compatible embeddings (`awaiting_embeddings` otherwise); marks DuckDB FTS stale in-transaction and rebuilds on demand for BM25/hybrid experiments. Standalone CLI document delete is not implemented (documented limitation; full details in [docs/architecture.md](docs/architecture.md#4-document-lifecycle)).
+Accepts `.pdf`, `.md`, `.txt`; warns and marks `empty`/`not_indexed` on scanned image-only PDFs (no OCR); hashes raw bytes with SHA-256 to skip duplicate aliases (`skipped_duplicate`) and transactionally retire stale records if a modified file matches another canonical SHA-256; atomically replaces stale chunks/embeddings on content change; marks documents `indexed` only when all chunks have compatible embeddings (`awaiting_embeddings` otherwise); marks DuckDB FTS stale in-transaction and rebuilds on demand for BM25/hybrid experiments. Standalone CLI document delete is not implemented; lifecycle requirements and acceptance criteria are summarized in [the PRD](docs/ResearchLens_PRD.md#fr-02-document-ingestion).
 
 ### Verified Production Configuration (`src/config.py`, `src/schemas.py`, `src/workflow.py`)
 
@@ -232,7 +232,7 @@ Every CLI and AgentOS response conforms to `FinalResponse` (`src/schemas.py`) wi
 
 ### Retrieval Baseline (Local `BAAI/bge-small-en-v1.5`, 25 Queries: 23 Answerable, 2 Unsupported)
 - `Recall@1 = 0.7391` | `Recall@4 = 0.9565` | `Hit@4 = 0.9565` | `MRR@4 = 0.8804` | `MultiDocCov@4 = 1.0000`
-- One genuine miss remains documented: `R13` (`MARGIN_M` identifier). See [docs/phase7a_retrieval.md](docs/phase7a_retrieval.md).
+- One genuine miss remains documented: `R13` (`MARGIN_M` identifier); it remains in the evaluation denominator rather than being removed or relabelled.
 
 ### Live End-to-End Evaluation (Groq `openai/gpt-oss-120b` Primary)
 - **Full sequential 10-case batch ([end_to_end_groq_final.json](eval/results/end_to_end_groq_final.json), commit `a315bd6`):** **`8/10` passed** (`19/30` HTTP calls). Passed: `E01`–`E04`, `E06`, `E07`, `E09`, `E10`. Failures: `E05` (free model stochastically emitted `facts=[]` → safe abstention) and `E08` (Groq rolling `8,000` TPM `rate_limited`).
@@ -248,14 +248,40 @@ Every CLI and AgentOS response conforms to `FinalResponse` (`src/schemas.py`) wi
 
 - **AgentOS Browser Control Plane (`os.agno.com` → `http://127.0.0.1:7777`):** Verified live for document (`80%`, `baseline.md`) and hybrid `E05` (`+12.5%`, `10 pp`), including sessions and full trace trees.
 - **Four-layer E05 diagnostic abstentions & final runtime check:** Two preceding live Groq E05 runs on commit `6c838ba` (`eval/results/end_to_end_groq_e05_four_layer_rerun.json` and `eval/results/end_to_end_groq_e05_four_layer_retry.json`, kept untracked as diagnostics) returned safe abstentions (`status=insufficient_evidence`, `2` HTTP calls each) because Groq omitted `facts=[]` despite returning `2/2` valid citations. Deterministic fact recovery was then implemented and verified offline (`tests/test_fact_recovery.py`). In the final live E05 pass on commit `45bb4a8` ([end_to_end_groq_e05_fact_recovery_final.json](eval/results/end_to_end_groq_e05_fact_recovery_final.json), `3` HTTP calls, `4,663.83 ms`, `detected_purpose=retrieve_evidence_and_compute_grounded_metric`, `deadline_status=ok`, `0` repairs/retries, `guardrail_rejection_codes=[]`), Groq supplied both facts directly (`deterministic_fact_recovery_attempted=false`, `deterministic_fact_recovery_used=false`, `recovered_fact_count=0`). That run verifies the latest runtime did not regress the normal model-fact path, while the fact-recovery fallback path itself is proven offline.
-- **Groq vs. OpenRouter compatibility:** Groq forbids combining `response_format={"type":"json_object"}` with `tools`; Groq therefore executes bounded deterministic retrieval followed by one tool-free JSON synthesis call, while OpenRouter retains native `search_documents` tool calling (`nvidia/nemotron-3.5-super-vl:free` scored `14/15` routing and `4/4` tool probes before its `50/day` quota). See [docs/phase7b_live_evaluation.md](docs/phase7b_live_evaluation.md).
+- **Groq vs. OpenRouter compatibility:** Groq forbids combining `response_format={"type":"json_object"}` with `tools`; Groq therefore executes bounded deterministic retrieval followed by one tool-free JSON synthesis call, while OpenRouter retains native `search_documents` tool calling (`nvidia/nemotron-3.5-super-vl:free` scored `14/15` routing and `4/4` tool probes before its `50/day` quota). The submission evidence index distinguishes complete runs, targeted confirmations, and superseded diagnostics in [the deliverables guide](docs/SUBMISSION_DELIVERABLES.md#6-evidence-artifacts).
 
 ---
 
-## 11. Threat Model & Known Limitations
+## 11. Evaluation Criteria and Reviewer Evidence
+
+This section maps the case-study scoring criteria directly to inspectable implementation evidence. The goal is to make the design defensible without asking the reviewer to infer architecture from filenames or accept claims without tests.
+
+| Evaluation criterion | How ResearchLens addresses it | Where to inspect |
+|---|---|---|
+| **Agent Design** | The system uses a real Coordinator, Research Agent, and General Agent with different responsibilities and enforced tool permissions. The Coordinator produces a validated routing decision; the Research Agent alone retrieves; the General Agent handles general reasoning and grounded calculation planning. This is orchestration with explicit handoffs, not three prompts performing the same task. | `src/workflow.py`, `src/agents/`, `src/tools/dispatcher.py`, `tests/test_four_layer_architecture.py`, `tests/test_workflow_hybrid.py` |
+| **RAG Quality** | Retrieval is selective, scope-aware, and evaluated separately from answer generation. Document answers expose current authorized chunks, verbatim quotes, source metadata, and relevance scores. The measured BGE baseline reaches `Recall@4=0.9565` and `MRR@4=0.8804`; one genuine identifier miss remains visible. | `src/rag/ingest.py`, `src/rag/retrieve.py`, `src/evidence.py`, `eval/retrieval_eval.py`, `eval/retrieval_queries.json`, `tests/test_retrieval.py` |
+| **Tool Usage** | Tools use Pydantic contracts and a central authorization boundary. Agent, route, document scope, arguments, budget, and deadline are validated before Python execution. The calculator uses restricted AST/`Decimal`; no model-generated Python, SQL, shell, or filesystem command is executed. | `src/tools/`, `src/calculations.py`, `src/schemas.py`, `tests/test_calculator.py`, `tests/test_search_tool.py`, `tests/test_grounded_calculations.py` |
+| **System Design** | Schemas, ingestion, persistence, retrieval, providers, evidence validation, calculations, orchestration, interfaces, and evaluation are separate modules. One request-scoped policy propagates the deadline and budgets through the four execution layers. Provider fallback is availability-only and cannot weaken evidence or scope rules. | `src/runtime.py`, `src/workflow.py`, `src/agents/provider.py`, `src/schemas.py`, [PRD](docs/ResearchLens_PRD.md), [deliverables guide](docs/SUBMISSION_DELIVERABLES.md) |
+| **Code Quality** | The repository uses typed Pydantic boundaries, deterministic failure categories, sanitized logs, focused regression suites, Ruff lint/format checks, dependency validation, and offline tests. The latest UI checkpoint records `348` passing tests, while evaluation reports remain versioned and distinguish diagnostic runs from final evidence. | `pyproject.toml`, `requirements.lock`, `tests/`, `offline_test.py`, `sync_colab.py`, `eval/results/` |
+| **Thinking** | The README states decisions, rejected alternatives, and trade-offs: deterministic guardrails instead of a verifier agent; least-privilege dispatch instead of trusting tool calls; one deadline instead of unrelated timeouts; exact DuckDB retrieval instead of premature ANN infrastructure; and honest disclosure of free-tier, corpus-size, OCR, and semantic-entailment limitations. | Sections 2, 4, 6, 7, 8, 10, and 12 of this README |
+
+### Why this is more than prompt chaining
+
+Prompt chaining passes text from one model call to another and trusts the result. ResearchLens instead maintains typed state and deterministic trust boundaries between steps. A model may propose a route, citation, extracted fact, or calculation plan, but application code independently verifies authorization, current retrieval membership, verbatim source text, numerical provenance, semantic comparison direction, request budgets, and final response structure. Unsafe or unsupported proposals are rejected, clarified, or converted into evidence-aware abstentions.
+
+### What the measured results do and do not prove
+
+- Retrieval metrics measure whether relevant source material is found; they do not prove that a generated answer is correct.
+- End-to-end cases measure routing, tool selection, answer checks, evidence rendering, and failure behavior; they do not establish production reliability at scale.
+- Targeted isolated passes verify specific fixes but are not represented as a single `10/10` sequential provider run.
+- Free-model failures, rate limits, and genuine retrieval misses are retained in reports because removing them would make the evaluation less informative.
+
+---
+
+## 12. Threat Model & Known Limitations
 
 ### Security Controls (Implemented Only)
-Embedded prompt injection → untrusted-data framing; fabricated citations → verbatim quote + live DuckDB check; numerical hallucination → grounded fact/clause validation; arbitrary code execution → restricted AST (no `eval`); tool abuse → least-privilege `ToolDispatcher`; unauthorized document access → effective-scope intersection; secret leakage → `.env` gitignored + `SecretStr` + output/path redaction; retry explosion → single retry owner + budgets + deadline; provider substitution → free-only allowlist; stale evidence → live DuckDB/current-retrieval check. Full table in [docs/architecture.md](docs/architecture.md#5-security-threat-model).
+Embedded prompt injection → untrusted-data framing; fabricated citations → verbatim quote + live DuckDB check; numerical hallucination → grounded fact/clause validation; arbitrary code execution → restricted AST (no `eval`); tool abuse → least-privilege `ToolDispatcher`; unauthorized document access → effective-scope intersection; secret leakage → `.env` gitignored + `SecretStr` + output/path redaction; retry explosion → single retry owner + budgets + deadline; provider substitution → free-only allowlist; stale evidence → live DuckDB/current-retrieval check. Formal security acceptance requirements are listed in [the PRD](docs/ResearchLens_PRD.md#nfr-01-security).
 
 ### Known Limitations & Out-of-Scope Items
 - **Small self-authored corpus:** Evaluation metrics are dataset-specific (`4` sample documents, `25` retrieval queries).
