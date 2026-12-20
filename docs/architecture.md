@@ -23,6 +23,7 @@ ResearchLens uses native **Agno 3.3.4** (`Workflow`, `Router`, `Agent`, `AgentOS
 - **Tracing & metrics:** OpenTelemetry tracing in AgentOS (`tmp/agno_sessions.db`, SQLite) plus per-request `ExecutionMetrics` and sanitized `ResearchDiagnostics`.
 - **Secret redaction:** `.env` gitignored, `SecretStr` config, `redact_secrets()` and local user-path scrubbing on errors and outputs.
 - **Provider fallback:** Free-only Groq → OpenRouter fallback triggered **strictly** on provider availability errors (never on semantic, routing, or evidence failures), with loop prevention.
+- **Deterministic hybrid fact recovery:** When a free model omits structured facts (`facts=[]`) despite returning already-validated citations on a hybrid query, `recover_numerical_facts_from_validated_citations()` recovers candidate operands only under strict unambiguous preconditions and re-validates them through Phase 4 (`validate_extracted_facts()` and `validate_and_execute_grounded_calculation()`). This fallback is verified offline (`tests/test_fact_recovery.py`); the final live E05 verification (`eval/results/end_to_end_groq_e05_fact_recovery_final.json` on `45bb4a8`) received two model-supplied facts (`deterministic_fact_recovery_attempted=false`, `recovered_fact_count=0`) and confirms the latest runtime did not regress the normal model-fact path.
 
 ---
 
